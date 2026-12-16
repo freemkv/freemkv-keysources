@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.8.12] — UNRELEASED
+
+### Fixed
+
+- The locked cookie is 0.18.3 and url 2.5.9, for RUSTSEC-2026-0594 and -0592.
+
 ## [1.8.11] — 2026-11-21
 
 ### Fixed
