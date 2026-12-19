@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.8.13] — UNRELEASED
+
+### Changed
+
+- Aligned the component version with freemkv 1.8.13. No key-source changes.
+
 ## [1.8.12] — 2026-12-18
 
 ### Fixed
