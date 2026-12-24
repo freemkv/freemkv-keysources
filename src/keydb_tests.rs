@@ -1887,3 +1887,182 @@ fn store_entries_counts_distinct_disc_entries() {
     let r = KeySource::resolve_unit_keys(&src, &ctx("AABB", Vec::new(), None)).unwrap();
     assert!(r.matched, "a bare uppercase hash matches like find_disc");
 }
+
+// A keydb served once through a FIFO, as `<(gunzip -c keydb.cfg.gz)` is.
+#[cfg(unix)]
+fn fifo_keydb(tag: &str, body: &[u8]) -> std::path::PathBuf {
+    let path = scratch(tag).join("keydb.cfg");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .expect("mkfifo must run");
+    assert!(made.success(), "mkfifo failed");
+    let (to, bytes) = (path.clone(), body.to_vec());
+    std::thread::spawn(move || std::fs::write(to, bytes));
+    path
+}
+
+// Run `f` on its own thread: opening a drained FIFO again would block forever.
+#[cfg(unix)]
+fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("a keydb lookup must not block or panic")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_keydb_is_read_once_and_answers_every_lookup() {
+    let body = format!(
+        "| HC | HOST_PRIV_KEY 0x{} | HOST_CERT 0x{}\n0xaabb = T | U | 1-0x{}\n",
+        "00".repeat(20),
+        "00".repeat(92),
+        "01".repeat(16)
+    );
+    let src = KeydbSource::new(fifo_keydb("fifo", body.as_bytes()));
+    let (first, again, miss, certs, parses) = bounded(move || {
+        let keys = |hash: &str| src.get_unit_keys(&ctx(hash, Vec::new(), None));
+        (
+            keys(HASH),
+            keys(HASH),
+            keys("0xccdd"),
+            src.host_certs().len() + KeySource::host_certs(&src, None).len(),
+            src.parse_count(),
+        )
+    });
+    let want = [UnitKey::new(0, [0x01; 16])];
+    assert_eq!(first.expect("a FIFO keydb is readable"), want);
+    assert_eq!(again.expect("the answer is kept"), want);
+    assert!(miss.expect("a miss is not a failure").is_empty());
+    assert_eq!(certs, 2);
+    assert_eq!(parses, 1);
+}
+
+// The stream is gone after one read, so a later lookup must not take it for an empty keydb.
+#[cfg(unix)]
+#[test]
+fn an_unusable_fifo_keydb_stays_a_failure() {
+    let src = KeydbSource::new(fifo_keydb("fifo-bad", &[0xff, b'\n']));
+    let (first, again) = bounded(move || {
+        let keys = || src.get_unit_keys(&ctx(HASH, Vec::new(), None));
+        (keys(), keys())
+    });
+    assert!(matches!(first, Err(Error::KeydbInvalid)));
+    assert!(matches!(again, Err(Error::KeydbInvalid)));
+}
+
+// Collects every event's fields, so a test can read what a log line says.
+struct Capture(std::sync::Arc<std::sync::Mutex<String>>);
+
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        event.record(&mut Fields(&mut log));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[cfg(unix)]
+#[test]
+fn a_load_failure_logs_its_reason() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    // A second live dispatcher keeps tracing from caching another test thread's "no one
+    // is listening" for the callsite.
+    let _other = tracing::Dispatch::new(Capture(Default::default()));
+    let src = KeydbSource::new(scratch("load-reason"));
+    tracing::subscriber::with_default(Capture(log.clone()), || {
+        assert!(
+            src.get_unit_keys(&ctx(HASH, Vec::new(), None)).is_err(),
+            "a directory is not a keydb"
+        );
+    });
+    let log = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(log.contains("os error"), "no reason in the log: {log}");
+}
+
+#[test]
+fn save_counts_a_first_row_behind_a_bom() {
+    let src = KeydbSource::new(scratch("save-bom").join("k.cfg"));
+    let body = format!("\u{feff}0xaabb = T | U | 1-0x{}\n", "01".repeat(16));
+    let saved = src
+        .save(body.as_bytes())
+        .expect("the parser reads this row, so save must count it");
+    assert_eq!(saved.entries, 1);
+}
+
+// Unit Keys for disc HASH, derived from a keydb FILE whose only key material is `pool_row`.
+fn keys_from_pool_file(tag: &str, pool_row: &str, slot: u8, cv: [u8; 16]) -> Vec<UnitKey> {
+    let mk_dv: [u8; 16] = [
+        0x05, 0xA7, 0x4C, 0xC9, 0xD0, 0x2E, 0x9F, 0x4B, 0x42, 0xDF, 0x2C, 0x0A, 0xAD, 0x79, 0x58,
+        0xF4,
+    ];
+    let mut mkb = Vec::new();
+    mkb.extend_from_slice(&mkb_record(0x10, &[0, 0, 0, 0x20, 0, 0, 0, 0x52]));
+    mkb.extend_from_slice(&mkb_record(0x86, &mk_dv));
+    mkb.extend_from_slice(&mkb_record(0x04, &[slot, 0x00, 0x00, 0x04, 0x00]));
+    mkb.extend_from_slice(&mkb_record(0x05, &cv));
+
+    let path = scratch(tag).join("keydb.cfg");
+    std::fs::write(&path, format!("{pool_row}\n{HASH} = T\n")).unwrap();
+    let ctx = MockCtx {
+        disc_hash: HASH.into(),
+        vid: Some(Vid([0x42; 16])),
+        mkb,
+        enc_title_keys: vec![[0x10; 16], [0x20; 16]],
+    };
+    KeydbSource::new(&path).get_unit_keys(&ctx).unwrap()
+}
+
+// The Media Key both pool fixtures resolve to (as KAT (f)).
+fn pool_expected() -> Vec<UnitKey> {
+    let mk: [u8; 16] = [
+        0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
+        0xAF,
+    ];
+    crate::uks_from_vuk(&derive_vuk(&mk, &[0x42; 16]), &[[0x10; 16], [0x20; 16]])
+}
+
+#[test]
+fn a_keydb_files_processing_key_derives_unit_keys() {
+    let cv: [u8; 16] = [
+        0x72, 0x23, 0x96, 0x80, 0xB5, 0xC5, 0x2B, 0x9D, 0x63, 0xE9, 0xEC, 0x92, 0xCF, 0xAF, 0xDE,
+        0x1B,
+    ];
+    let row = "| PK | 0x112233445566778899aabbccddeeff00";
+    assert_eq!(keys_from_pool_file("file-pk", row, 0, cv), pool_expected());
+}
+
+// The device sits one G3 step above the processing key: PK = AESG3(DK, 1).
+#[test]
+fn a_keydb_files_device_key_derives_unit_keys() {
+    let cv: [u8; 16] = [
+        0x52, 0x72, 0xE2, 0xEB, 0xE6, 0xB7, 0xBC, 0xD5, 0x2D, 0x4C, 0x90, 0x43, 0xAD, 0x26, 0x2B,
+        0x55,
+    ];
+    let row = format!(
+        "| DK | DEVICE_KEY 0x{} | DEVICE_NODE 0x0800 | KEY_UV 0x00000400 | KEY_U_MASK_SHIFT 0x17",
+        "22".repeat(16)
+    );
+    assert_eq!(
+        keys_from_pool_file("file-dk", &row, 0x17, cv),
+        pool_expected()
+    );
+}
