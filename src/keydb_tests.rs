@@ -1888,18 +1888,35 @@ fn store_entries_counts_distinct_disc_entries() {
     assert!(r.matched, "a bare uppercase hash matches like find_disc");
 }
 
+#[cfg(unix)]
+fn make_fifo(path: &std::path::Path) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo must run");
+    assert!(made.success(), "mkfifo failed");
+}
+
+// Write `body` into the FIFO once, from another thread: the open waits for a reader.
+#[cfg(unix)]
+fn feed(path: &std::path::Path, body: &[u8]) {
+    let (to, bytes) = (path.to_path_buf(), body.to_vec());
+    std::thread::spawn(move || std::fs::write(to, bytes));
+}
+
 // A keydb served once through a FIFO, as `<(gunzip -c keydb.cfg.gz)` is.
 #[cfg(unix)]
 fn fifo_keydb(tag: &str, body: &[u8]) -> std::path::PathBuf {
     let path = scratch(tag).join("keydb.cfg");
-    let made = std::process::Command::new("mkfifo")
-        .arg(&path)
-        .status()
-        .expect("mkfifo must run");
-    assert!(made.success(), "mkfifo failed");
-    let (to, bytes) = (path.clone(), body.to_vec());
-    std::thread::spawn(move || std::fs::write(to, bytes));
+    make_fifo(&path);
+    feed(&path, body);
     path
+}
+
+// A keydb whose one row gives disc HASH the Unit Key `[key; 16]`.
+#[cfg(unix)]
+fn one_row(key: u8) -> String {
+    format!("0xaabb = T | U | 1-0x{}\n", format!("{key:02x}").repeat(16))
 }
 
 // Run `f` on its own thread: opening a drained FIFO again would block forever.
@@ -1952,6 +1969,169 @@ fn an_unusable_fifo_keydb_stays_a_failure() {
     assert!(matches!(again, Err(Error::KeydbInvalid)));
 }
 
+// `MockCtx` with a Stop token.
+#[cfg(unix)]
+struct HaltCtx(MockCtx, libfreemkv::Halt);
+
+#[cfg(unix)]
+impl ResolveCtx for HaltCtx {
+    fn disc_hash(&self) -> &str {
+        self.0.disc_hash()
+    }
+    fn title(&self) -> Option<&str> {
+        self.0.title()
+    }
+    fn vid(&self) -> Option<Vid> {
+        self.0.vid()
+    }
+    fn mkb(&self) -> Result<&[u8], Error> {
+        self.0.mkb()
+    }
+    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
+        self.0.enc_title_keys()
+    }
+    fn samples(&self, n: usize) -> Result<Vec<Vec<u8>>, Error> {
+        self.0.samples(n)
+    }
+    fn halt(&self) -> Option<&libfreemkv::Halt> {
+        Some(&self.1)
+    }
+}
+
+// Stop ends a lookup whose pipe has no writer yet. The read itself goes on: it answers the
+// lookup that was already waiting and the next one.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_the_wait_for_a_stream_and_the_read_goes_on() {
+    let path = scratch("fifo-stop").join("keydb.cfg");
+    make_fifo(&path);
+    let src = KeydbSource::new(&path);
+    let waiting = {
+        let src = src.clone();
+        std::thread::spawn(move || src.get_unit_keys(&ctx(HASH, Vec::new(), None)))
+    };
+    let stopped = {
+        let src = src.clone();
+        bounded(move || {
+            let halt = libfreemkv::Halt::new();
+            let stop = halt.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                stop.cancel();
+            });
+            src.get_unit_keys(&HaltCtx(ctx(HASH, Vec::new(), None), halt))
+        })
+    };
+    assert!(matches!(stopped, Err(Error::Halted)));
+
+    feed(&path, one_row(0x01).as_bytes());
+    let (waited, next, parses) = bounded(move || {
+        (
+            waiting.join().expect("the waiting lookup must not panic"),
+            src.get_unit_keys(&ctx(HASH, Vec::new(), None)),
+            src.parse_count(),
+        )
+    });
+    let want = [UnitKey::new(0, [0x01; 16])];
+    assert_eq!(waited.expect("the other lookup was not stopped"), want);
+    assert_eq!(next.expect("the read went on"), want);
+    assert_eq!(parses, 1);
+}
+
+// Two readers would split the stream's bytes, so overlapping first lookups share one read.
+#[cfg(unix)]
+#[test]
+fn two_first_lookups_share_one_read_of_a_stream() {
+    let path = scratch("fifo-shared-read").join("keydb.cfg");
+    make_fifo(&path);
+    let src = KeydbSource::new(&path);
+    let start = Arc::new(std::sync::Barrier::new(3));
+    let lookups: Vec<_> = (0..2)
+        .map(|_| {
+            let (src, start) = (src.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                src.get_unit_keys(&ctx(HASH, Vec::new(), None))
+            })
+        })
+        .collect();
+    start.wait();
+    // No read can finish before the writer opens the FIFO. The delay lets both lookups reach
+    // the stream first, so a second reader would show; a source with one reader always passes.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    feed(&path, one_row(0x01).as_bytes());
+    let (answers, parses) = bounded(move || {
+        let answers: Vec<_> = lookups
+            .into_iter()
+            .map(|l| l.join().expect("a lookup must not panic"))
+            .collect();
+        (answers, src.parse_count())
+    });
+    for answer in answers {
+        assert_eq!(
+            answer.expect("both lookups are answered"),
+            [UnitKey::new(0, [0x01; 16])]
+        );
+    }
+    assert_eq!(parses, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recreated_fifo_is_read_afresh() {
+    let path = fifo_keydb("fifo-recreated", one_row(0x01).as_bytes());
+    let src = KeydbSource::new(&path);
+    let lookup = |src: &KeydbSource| {
+        let src = src.clone();
+        bounded(move || src.get_unit_keys(&ctx(HASH, Vec::new(), None)))
+    };
+    let first = lookup(&src).expect("the first stream is readable");
+    assert_eq!(first, [UnitKey::new(0, [0x01; 16])]);
+    // Moved, not deleted, so the new FIFO cannot be given its inode.
+    std::fs::rename(&path, path.with_extension("old")).unwrap();
+    make_fifo(&path);
+    feed(&path, one_row(0x02).as_bytes());
+    let second = lookup(&src).expect("the second stream is readable");
+    assert_eq!(second, [UnitKey::new(0, [0x02; 16])]);
+    assert_eq!(src.parse_count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_damaged_fifo_keydb_warns_on_every_lookup() {
+    let body = format!("{}0xZZ = T\n", one_row(0x01));
+    let src = KeydbSource::new(fifo_keydb("fifo-warn", body.as_bytes()));
+    let warnings = bounded(move || {
+        [(); 2].map(|()| {
+            src.get_unit_keys(&ctx(HASH, Vec::new(), None))
+                .expect("the good row still answers");
+            src.warning_count()
+        })
+    });
+    assert_eq!(warnings, [1, 2]);
+}
+
+// `save` replaces the FIFO with a file, so nothing can use the kept parse again.
+#[cfg(unix)]
+#[test]
+fn a_save_over_a_fifo_drops_what_was_read_from_it() {
+    let path = fifo_keydb("fifo-save", one_row(0x01).as_bytes());
+    let shared = KeydbSource::shared(&path);
+    let src = shared.clone();
+    bounded(move || src.get_unit_keys(&ctx(HASH, Vec::new(), None)))
+        .expect("the stream is readable");
+    KeydbSource::new(&path)
+        .save(one_row(0x02).as_bytes())
+        .unwrap();
+    assert!(shared.inner.stream.lock().unwrap().is_none());
+    assert_eq!(
+        shared
+            .get_unit_keys(&ctx(HASH, Vec::new(), None))
+            .expect("the saved file is readable"),
+        [UnitKey::new(0, [0x02; 16])]
+    );
+}
+
 // Collects every event's fields, so a test can read what a log line says.
 #[cfg(unix)]
 struct Capture(std::sync::Arc<std::sync::Mutex<String>>);
@@ -1984,22 +2164,39 @@ impl tracing::Subscriber for Capture {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+// What a lookup in the unusable keydb at `path` logs.
 #[cfg(unix)]
-#[test]
-fn a_load_failure_logs_its_reason() {
+fn load_failure_log(path: std::path::PathBuf) -> String {
     let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     // A second live dispatcher keeps tracing from caching another test thread's "no one
     // is listening" for the callsite.
     let _other = tracing::Dispatch::new(Capture(Default::default()));
-    let src = KeydbSource::new(scratch("load-reason"));
+    let src = KeydbSource::new(path);
     tracing::subscriber::with_default(Capture(log.clone()), || {
-        assert!(
-            src.get_unit_keys(&ctx(HASH, Vec::new(), None)).is_err(),
-            "a directory is not a keydb"
-        );
+        assert!(src.get_unit_keys(&ctx(HASH, Vec::new(), None)).is_err());
     });
-    let log = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_load_failure_logs_its_reason() {
+    // A directory is not a keydb.
+    let log = load_failure_log(scratch("load-reason"));
     assert!(log.contains("os error"), "no reason in the log: {log}");
+}
+
+// The fixed text names both causes (too big, not UTF-8); only the error field says which.
+#[cfg(unix)]
+#[test]
+fn an_invalid_keydb_logs_which_reason_it_was() {
+    let path = scratch("load-reason-utf8").join("keydb.cfg");
+    std::fs::write(&path, [0xff, b'\n']).unwrap();
+    let log = load_failure_log(path);
+    assert!(
+        log.contains("error=keydb.cfg is not valid UTF-8"),
+        "no reason in the log: {log}"
+    );
 }
 
 #[test]

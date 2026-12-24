@@ -736,7 +736,7 @@ fn parse_counts_unparseable_disc_row() {
 
 // ── `0X` disc rows / the save() lockstep ── an uppercase row was once
 // dropped with no diagnostic. Catches the mutation that removes the `0X`
-// arm of `is_disc_entry_line`.
+// arm of `dispatch_line`.
 #[test]
 fn disc_row_with_uppercase_0x_prefix_is_parsed() {
     let v = "33".repeat(16);
@@ -748,10 +748,10 @@ fn disc_row_with_uppercase_0x_prefix_is_parsed() {
     );
     // The hash is lowercased on the way in, so lookup is unaffected.
     assert_eq!(db.find_vuk("0xabcdef"), Some([0x33u8; 16]));
-    assert!(is_disc_entry_line("0XAA = T"));
-    assert!(is_disc_entry_line("0xaa = T"));
+    assert!(is_parseable_entry_line("0XAA = T"));
+    assert!(is_parseable_entry_line("0xaa = T"));
     // Still not a disc row without the " = " separator.
-    assert!(!is_disc_entry_line("0XAABBCC"));
+    assert!(!is_parseable_entry_line("0XAABBCC"));
 }
 
 // ── One allocation per disc hash, not two ── map key and entry's own
@@ -1630,14 +1630,35 @@ fn parse_rejects_a_disc_hash_that_is_not_hex() {
     assert!(!is_parseable_entry_line("0X =\t   =  ="));
 }
 
-/// Fuzz crash input (keysources `parsers` target): every disc entry must
-/// survive a `to_keydb_cfg` → `parse` round trip.
+/// Every disc entry, with its own fields, must survive a `to_keydb_cfg` → `parse` round trip.
 #[test]
-fn to_keydb_cfg_round_trip_keeps_every_disc_entry_from_fuzz_input() {
-    let input = "0X  =  =\t\n    0X =\t   =  =\t\nXH";
-    let db = KeyDb::parse(input);
-    let reparsed = KeyDb::parse(&db.to_keydb_cfg());
-    assert_eq!(db.disc_entries.len(), reparsed.disc_entries.len());
+fn to_keydb_cfg_round_trip_keeps_every_disc_entry() {
+    let k = |b: u8| format!("0x{}", format!("{b:02x}").repeat(16));
+    let input = format!(
+        "0xaa = First | V | {}\n0XBB = Second | M | {} | I | {}\n0xcc = Third | U | 1-{} 2-{}\n",
+        k(1),
+        k(2),
+        k(3),
+        k(4),
+        k(5)
+    );
+    let rows = |db: &KeyDb| {
+        let mut rows: Vec<_> = db
+            .disc_entries
+            .values()
+            .map(|e| {
+                let hash = e.disc_hash.to_string();
+                let units = e.unit_keys.clone();
+                (hash, e.title.clone(), e.media_key, e.vid, e.vuk, units)
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let db = KeyDb::parse(&input);
+    assert_eq!(db.disc_entries.len(), 3);
+    assert_eq!(db.get_uk("0xcc"), [(1, [4; 16]), (2, [5; 16])]);
+    assert_eq!(rows(&KeyDb::parse(&db.to_keydb_cfg())), rows(&db));
 }
 
 #[test]
