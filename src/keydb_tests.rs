@@ -1953,16 +1953,20 @@ fn an_unusable_fifo_keydb_stays_a_failure() {
 }
 
 // Collects every event's fields, so a test can read what a log line says.
+#[cfg(unix)]
 struct Capture(std::sync::Arc<std::sync::Mutex<String>>);
 
+#[cfg(unix)]
 struct Fields<'a>(&'a mut String);
 
+#[cfg(unix)]
 impl tracing::field::Visit for Fields<'_> {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         self.0.push_str(&format!("{}={value:?} ", field.name()));
     }
 }
 
+#[cfg(unix)]
 impl tracing::Subscriber for Capture {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true

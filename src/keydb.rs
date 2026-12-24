@@ -115,8 +115,9 @@ impl CacheEntry {
 // A keydb read from a path that cannot be seeked (pipe, FIFO). The stream is gone once read,
 // so the whole parse, or the read's failure, is kept for later lookups.
 struct StreamEntry {
-    // (dev, ino) of the path when it was read: a different stream there is read afresh.
-    id: (u64, u64),
+    // (dev, ino, birth time where the filesystem records one) of the path when it was read:
+    // a stream recreated there is read afresh, even when it reuses the inode.
+    id: (u64, u64, Option<std::time::SystemTime>),
     read: Result<(Arc<KeyDb>, ParseStats), (std::io::ErrorKind, String)>,
 }
 
@@ -201,10 +202,10 @@ impl KeydbSource {
     /// clone of ONE source, so its cached keydb survives the caller dropping each handle.
     ///
     /// The registry is keyed by the path exactly as given (no canonicalisation) and holds
-    /// each source for the process lifetime. Every lookup still re-checks the file, and
-    /// [`Self::save`] / [`Self::update`] through any source for the path drop the shared
-    /// cache. Use it for lookups (per-acquire key sources, scan-time host certs); writers
-    /// can keep using [`Self::new`].
+    /// each source for the process lifetime. Every lookup of a regular file still re-checks
+    /// it, and [`Self::save`] / [`Self::update`] through any source for the path drop the
+    /// shared cache; a pipe or FIFO is read once. Use it for lookups (per-acquire key
+    /// sources, scan-time host certs); writers can keep using [`Self::new`].
     pub fn shared(path: impl Into<PathBuf>) -> Self {
         let mut registry = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let inner = registry
@@ -253,7 +254,7 @@ impl KeydbSource {
             return Ok(None);
         }
         let stamp = FileStamp::of(&meta);
-        let id = (stamp.dev, stamp.ino);
+        let id = (stamp.dev, stamp.ino, meta.created().ok());
         let mut guard = inner.stream.lock().unwrap_or_else(|e| e.into_inner());
         let kept = guard.as_ref().filter(|entry| entry.id == id);
         let read = match kept.map(|entry| entry.read.clone()) {
