@@ -39,10 +39,8 @@ pub struct KeyDb {
     /// Per-disc VUK entries indexed by disc hash (hex lowercase).
     ///
     /// The key is `Arc<str>` and is the SAME allocation as the entry's own
-    /// [`DiscEntry::disc_hash`] — the map used to own a second `String` clone
-    /// of every hash, ~13 MB of pure duplication across the real keydb's 181k
-    /// entries (and now that [`crate::KeydbSource`] caches the parsed db for
-    /// the process lifetime, that duplication is resident, not transient).
+    /// [`DiscEntry::disc_hash`], so a loaded db holds each hash once, not twice
+    /// (~13 MB across the public keydb's 181k entries).
     /// `Arc<str>: Borrow<str>`, so lookups still take a plain `&str`.
     pub disc_entries: HashMap<Arc<str>, DiscEntry>,
 }
@@ -227,32 +225,20 @@ pub(crate) fn is_disc_entry_line(line: &str) -> bool {
     (line.starts_with("0x") || line.starts_with("0X")) && line.contains(" = ")
 }
 
-/// True when `line` is a row `KeyDb::parse` would actually ACCEPT into the db — a disc row OR a
-/// DK/PK/HC/HC2 row that its real parser accepts, not merely one carrying the right `| XX`
-/// prefix. `KeydbSource::save`'s "won't persist unparseable content" guard counts entries with
-/// THIS, so a syntactically prefixed but malformed DK/PK/HC row (right prefix, bad hex/short
-/// cert) can no longer inflate the entry count past the `entries > 0` check. Mirrors the
-/// dispatch in [`KeyDb::parse_counted`] exactly.
+/// True when `line` is a row `KeyDb::parse` would actually ACCEPT into the db: a disc row, or a
+/// DK/PK/HC/HC2 row its real parser accepts, not merely one carrying the right prefix.
+/// `KeydbSource::save`'s "won't persist unparseable content" guard counts entries with THIS,
+/// through [`dispatch_line`], so the count cannot drift from the parser.
 pub(crate) fn is_parseable_entry_line(line: &str) -> bool {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
-        return false;
+    let mut keys = GlobalKeys::default();
+    match dispatch_line(line, &mut keys, &mut ParseStats::default()) {
+        Some(row) => is_disc_entry_line(row) && KeyDb::parse_disc_entry(row).is_some(),
+        None => {
+            !keys.device_keys.is_empty()
+                || !keys.processing_keys.is_empty()
+                || !keys.host_certs.is_empty()
+        }
     }
-    // Order matches `parse_counted`: HC2 before HC (both share the `| HC`
-    // prefix); an orphan DK (no position fields) still counts as a DK.
-    if line.starts_with("| DK") {
-        return KeyDb::parse_device_key(line).is_some() || KeyDb::parse_orphan_dk(line).is_some();
-    }
-    if line.starts_with("| PK") {
-        return KeyDb::parse_processing_key(line).is_some();
-    }
-    if line.starts_with("| HC2") {
-        return KeyDb::parse_host_cert_v2(line).is_some();
-    }
-    if line.starts_with("| HC") {
-        return KeyDb::parse_host_cert(line).is_some();
-    }
-    is_disc_entry_line(line) && KeyDb::parse_disc_entry(line).is_some()
 }
 
 /// The keydb's global (non-disc) rows: device keys, processing keys, host certs.

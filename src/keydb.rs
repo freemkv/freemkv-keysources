@@ -19,9 +19,7 @@ use libfreemkv::aacs::types::{DeviceKey, HostCert, MediaKey, UnitKey, Vid};
 use libfreemkv::keysource::{ResolveCtx, UnitKeyResolution};
 use libfreemkv::{Error, KeySource};
 
-#[cfg(test)]
-use crate::keydb_format::KeyDb;
-use crate::keydb_format::{DiscEntry, rank_host_certs};
+use crate::keydb_format::{DiscEntry, KeyDb, ParseStats, rank_host_certs};
 use crate::keydb_index::{KeydbIndex, Lookup};
 // Decompression-bomb cap on decompressed keydb size: a tiny zip/gz could
 // inflate to GiB and OOM the refresh thread. Same constant `KeyDb::load`
@@ -114,14 +112,23 @@ impl CacheEntry {
     }
 }
 
+// A keydb read from a path that cannot be seeked (pipe, FIFO). The stream is gone once read,
+// so the whole parse, or the read's failure, is kept for later lookups.
+struct StreamEntry {
+    // (dev, ino) of the path when it was read: a different stream there is read afresh.
+    id: (u64, u64),
+    read: Result<(Arc<KeyDb>, ParseStats), (std::io::ErrorKind, String)>,
+}
+
 /// A [`KeySource`] backed by a local `keydb.cfg` file.
 ///
-/// The cache is an index, not the parsed map: the global rows plus each disc row's 20-byte
-/// hash and line offset (~4.3 MB for the public keydb against ~65 MB for a [`crate::KeyDb`]).
-/// A lookup binary-searches the hash and parses that one line, matching
-/// [`crate::KeyDb::find_disc`] (a duplicated hash resolves to its last row). The file's
-/// identity stamp is re-checked per call; a line that no longer holds its hash rebuilds the
-/// index. Clones share the cache; [`KeydbSource::shared`] shares one source per path.
+/// For a regular file the cache is an index, not the parsed map: the global rows plus each
+/// disc row's 20-byte hash and line offset (~4.3 MB for the public keydb against ~65 MB for a
+/// [`crate::KeyDb`]). A lookup parses the one matching line, like [`crate::KeyDb::find_disc`]
+/// (a duplicated hash resolves to its last row). The file's identity stamp is re-checked per
+/// call; a line that no longer holds its hash rebuilds the index. A pipe or FIFO cannot be
+/// seeked, so it is read once and its parsed map kept. Clones share the cache;
+/// [`KeydbSource::shared`] shares one source per path.
 #[derive(Clone)]
 pub struct KeydbSource {
     inner: Arc<Inner>,
@@ -134,6 +141,8 @@ struct Inner {
     // so there's nothing for concurrent readers to win. Poisoning recovers
     // rather than propagates — a panic elsewhere must not poison every lookup.
     cache: Mutex<Option<CacheEntry>>,
+    // Held across the read: two concurrent readers would split a stream's bytes.
+    stream: Mutex<Option<StreamEntry>>,
     // Cache MISSES (real reads+parses). The only honest way to assert the
     // cache from a test, since timing is flaky and the parsed value is
     // identical either way.
@@ -151,6 +160,7 @@ impl Inner {
         Self {
             path,
             cache: Mutex::new(None),
+            stream: Mutex::new(None),
             parses: AtomicUsize::new(0),
             mtime_granularity: MTIME_GRANULARITY,
             warnings: AtomicUsize::new(0),
@@ -188,7 +198,7 @@ impl KeydbSource {
     }
 
     /// The process-wide keydb source for `path`: every call with the same path returns a
-    /// clone of ONE source, so its parsed keydb survives the caller dropping each handle.
+    /// clone of ONE source, so its cached keydb survives the caller dropping each handle.
     ///
     /// The registry is keyed by the path exactly as given (no canonicalisation) and holds
     /// each source for the process lifetime. Every lookup still re-checks the file, and
@@ -229,6 +239,55 @@ impl KeydbSource {
             .expect("with_mtime_granularity needs a fresh, unshared source")
             .mtime_granularity = g;
         self
+    }
+
+    // The whole parse of a keydb that cannot be seeked, read on first use. `None` for a regular
+    // file, a directory or a path that cannot be examined: the index path handles those.
+    fn stream_db(&self) -> std::io::Result<Option<Arc<KeyDb>>> {
+        let inner = &*self.inner;
+        // Stat before open: opening a drained FIFO again would block for a writer.
+        let Ok(meta) = std::fs::metadata(&inner.path) else {
+            return Ok(None);
+        };
+        if meta.is_file() || meta.is_dir() {
+            return Ok(None);
+        }
+        let stamp = FileStamp::of(&meta);
+        let id = (stamp.dev, stamp.ino);
+        let mut guard = inner.stream.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = guard.as_ref().filter(|entry| entry.id == id);
+        let read = match kept.map(|entry| entry.read.clone()) {
+            Some(read) => read,
+            None => {
+                // A failed open consumed nothing, so it is not remembered.
+                let file = std::fs::File::open(&inner.path)?;
+                let read = KeyDb::load_counted(file, &inner.path)
+                    .map(|(db, stats)| (Arc::new(db), stats))
+                    .map_err(|e| (e.kind(), e.to_string()));
+                inner.parses.fetch_add(1, Ordering::Relaxed);
+                *guard = Some(StreamEntry {
+                    id,
+                    read: read.clone(),
+                });
+                read
+            }
+        };
+        match read {
+            Ok((db, stats)) => {
+                self.emit_parse_stats(&stats);
+                Ok(Some(db))
+            }
+            Err((kind, reason)) => Err(std::io::Error::new(kind, reason)),
+        }
+    }
+
+    // Every host cert in the keydb, best first.
+    fn ranked_host_certs(&self) -> std::io::Result<Vec<HostCert>> {
+        if let Some(db) = self.stream_db()? {
+            return Ok(db.host_certs_ranked());
+        }
+        let (index, _) = self.cached_index()?;
+        Ok(rank_host_certs(&index.keys.host_certs))
     }
 
     // The keydb index, from cache when unchanged (errors mirror KeyDb::load), plus the open
@@ -307,6 +366,9 @@ impl KeydbSource {
 
     // Resolve `ctx` against the keydb file (see `resolve_entry`).
     fn resolve_indexed(&self, ctx: &dyn ResolveCtx) -> std::io::Result<KeydbResolution> {
+        if let Some(db) = self.stream_db()? {
+            return Ok(Self::resolve_from(&db, ctx));
+        }
         let (index, entry) = self.lookup(ctx.disc_hash())?;
         Ok(Self::resolve_entry(
             entry.as_ref(),
@@ -336,9 +398,9 @@ impl KeydbSource {
         self.inner.parses.load(Ordering::Relaxed)
     }
 
-    // Turn a KeyDb::load failure into this source's verdict: MISSING is the documented benign
-    // case (Ok/None); everything else is logged and surfaced as an error, not silently reported
-    // as "no key".
+    // Turn a load failure into this source's verdict: MISSING is benign (None); everything
+    // else is logged with its reason (io errors never carry row text) and surfaced as an
+    // error, not silently reported as "no key".
     fn load_failure(&self, e: &std::io::Error) -> Option<Error> {
         match e.kind() {
             std::io::ErrorKind::NotFound => None,
@@ -346,6 +408,7 @@ impl KeydbSource {
                 tracing::warn!(
                     target: "freemkv::keysource",
                     path = %self.inner.path.display(),
+                    error = %e,
                     "keydb.cfg is unusable (over the size cap or not valid UTF-8) — this is a corrupt or truncated keydb, NOT a disc without a key"
                 );
                 Some(Error::KeydbInvalid)
@@ -355,6 +418,7 @@ impl KeydbSource {
                     target: "freemkv::keysource",
                     path = %self.inner.path.display(),
                     io_kind = ?kind,
+                    error = %e,
                     "keydb.cfg could not be read — NOT a disc without a key"
                 );
                 Some(Error::KeydbLoad {
@@ -382,7 +446,10 @@ impl KeydbSource {
             read_capped_to_string(std::io::Cursor::new(bytes))?
         };
 
+        // As `KeyDb::parse`, which reads the first row behind a BOM.
         let entries = text
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&text)
             .lines()
             // Mirror KeyDb::parse by running the same parsers, not a prefix check: a
             // right-prefix row with bad hex / short cert parses to nothing, so a prefix count
@@ -430,15 +497,12 @@ impl KeydbSource {
     /// Best first ([`crate::KeyDb::host_certs_ranked`]): this is what the scan-options
     /// builder hands the live-drive handshake as `DriveCredentials`.
     pub fn host_certs(&self) -> Vec<HostCert> {
-        match self.cached_index() {
-            Ok((index, _)) => rank_host_certs(&index.keys.host_certs),
-            // No error channel here (the scan-options builder wants a list), so
-            // the failure can only be LOGGED — but it must not be invisible.
-            Err(e) => {
-                let _ = self.load_failure(&e);
-                Vec::new()
-            }
-        }
+        // No error channel here (the scan-options builder wants a list), so
+        // the failure can only be LOGGED — but it must not be invisible.
+        self.ranked_host_certs().unwrap_or_else(|e| {
+            let _ = self.load_failure(&e);
+            Vec::new()
+        })
     }
 
     // Return terminal Unit Keys from a parsed keydb without I/O.
@@ -448,8 +512,7 @@ impl KeydbSource {
         Self::resolve_from(db, ctx).keys
     }
 
-    // `resolve_entry` over a whole parsed `KeyDb` (the unit tests' seam).
-    #[cfg(test)]
+    // `resolve_entry` over a whole parsed `KeyDb` (a streamed keydb, and the unit tests).
     fn resolve_from(db: &KeyDb, ctx: &dyn ResolveCtx) -> KeydbResolution {
         Self::resolve_entry(
             db.find_disc(ctx.disc_hash()),
@@ -811,14 +874,8 @@ impl KeySource for KeydbSource {
 
     // The keydb's host certs, best first. `mkb` is ignored: cert selection takes no disc input.
     fn host_certs(&self, _mkb: Option<u32>) -> Vec<HostCert> {
-        match self.cached_index() {
-            Ok((index, _)) => rank_host_certs(&index.keys.host_certs),
-            // Vec-returning trait method: log the failure, return nothing.
-            Err(e) => {
-                let _ = self.load_failure(&e);
-                Vec::new()
-            }
-        }
+        // The inherent method: same list, failures logged.
+        KeydbSource::host_certs(self)
     }
 
     // Keyed by disc hash, not by samples: asked once per resolve, not per
