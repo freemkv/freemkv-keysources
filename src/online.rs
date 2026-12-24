@@ -34,7 +34,7 @@ const FIRST_BYTE_RATE: u64 = 256 * 1024;
 /// Queries in flight per key-service host (stop-design-v5 §2.7).
 const MAX_QUERY_WORKERS_PER_HOST: usize = 4;
 /// How often a waiting caller re-checks its halt (the Stop design's `WAIT_SLICE`).
-const WORKER_POLL_SLICE: Duration = Duration::from_millis(20);
+pub(crate) const WORKER_POLL_SLICE: Duration = Duration::from_millis(20);
 /// Minimum encrypted-content samples the online source will send in one key
 /// request — re-exported from the base crate
 /// ([`libfreemkv::keysource::MIN_SAMPLE_UNITS`]) so this crate and

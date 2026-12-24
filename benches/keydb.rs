@@ -183,8 +183,8 @@ fn main() {
     drop(full);
     show_rss("full KeyDb dropped");
 
-    // What the engine does today: a fresh source per acquire, so every first
-    // lookup pays the full load.
+    // Without sharing: a fresh source per lookup pays the full index build every time. The
+    // engine does not run this path; see `KeydbSource::shared` below.
     time("KeydbSource::new + first lookup (cold)", 3, || {
         KeydbSource::new(&path).get_unit_keys(&hit).expect("lookup")
     });
@@ -216,8 +216,8 @@ fn main() {
     drop(src);
     show_rss("warm KeydbSource dropped");
 
-    // The engine's intended path: a fresh handle per acquisition and per scan,
-    // one parse per process behind them.
+    // What the engine does: a fresh handle per acquisition and per scan, one index build per
+    // process behind them.
     time("KeydbSource::shared + first lookup (cold)", 1, || {
         KeydbSource::shared(&path)
             .get_unit_keys(&hit)

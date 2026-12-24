@@ -10,17 +10,18 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use crate::uks_from_vuk;
 use libfreemkv::aacs::derive::{derive_media_key_from_dk, derive_media_key_from_pk, derive_vuk};
 use libfreemkv::aacs::trace::{KeyNode, MatchedEntry};
 use libfreemkv::aacs::types::{DeviceKey, HostCert, MediaKey, UnitKey, Vid};
 use libfreemkv::keysource::{ResolveCtx, UnitKeyResolution};
-use libfreemkv::{Error, KeySource};
+use libfreemkv::{Error, Halt, KeySource};
 
 use crate::keydb_format::{DiscEntry, KeyDb, ParseStats, rank_host_certs};
 use crate::keydb_index::{KeydbIndex, Lookup};
+use crate::online::WORKER_POLL_SLICE;
 // Decompression-bomb cap on decompressed keydb size: a tiny zip/gz could
 // inflate to GiB and OOM the refresh thread. Same constant `KeyDb::load`
 // uses on-disk, defined once in keydb_format so the two can't drift.
@@ -112,13 +113,104 @@ impl CacheEntry {
     }
 }
 
-// A keydb read from a path that cannot be seeked (pipe, FIFO). The stream is gone once read,
-// so the whole parse, or the read's failure, is kept for later lookups.
-struct StreamEntry {
+// The one read of a keydb at a path that cannot be seeked (pipe, FIFO), made on its own thread
+// and shared by every lookup. The stream is gone once read, so the whole parse, or the read's
+// failure, is kept for later lookups.
+struct StreamRead {
     // (dev, ino, birth time where the filesystem records one) of the path when it was read:
     // a stream recreated there is read afresh, even when it reuses the inode.
     id: (u64, u64, Option<std::time::SystemTime>),
-    read: Result<(Arc<KeyDb>, ParseStats), (std::io::ErrorKind, String)>,
+    // `None` while the read is running.
+    outcome: Mutex<Option<StreamOutcome>>,
+    finished: Condvar,
+}
+
+struct StreamOutcome {
+    opened: bool,
+    db: Result<(Arc<KeyDb>, ParseStats), (std::io::ErrorKind, String)>,
+}
+
+impl StreamRead {
+    fn start(
+        id: (u64, u64, Option<std::time::SystemTime>),
+        path: &Path,
+    ) -> std::io::Result<Arc<Self>> {
+        let read = Arc::new(Self {
+            id,
+            outcome: Mutex::new(None),
+            finished: Condvar::new(),
+        });
+        let (worker, path) = (read.clone(), path.to_path_buf());
+        std::thread::Builder::new()
+            .name("keysource-keydb".into())
+            .spawn(move || {
+                // A lookup without a halt waits for the outcome alone, so a panic must leave one.
+                let outcome = std::panic::catch_unwind(|| StreamOutcome::read(&path))
+                    .unwrap_or_else(|_| StreamOutcome {
+                        opened: true,
+                        db: Err((
+                            std::io::ErrorKind::Other,
+                            "the keydb reader panicked".into(),
+                        )),
+                    });
+                *worker.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                worker.finished.notify_all();
+            })?;
+        Ok(read)
+    }
+
+    // A failed open consumed nothing, so the next lookup may try again.
+    fn is_retryable(&self) -> bool {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|outcome| !outcome.opened)
+    }
+
+    // Wait for the read to end, or for `halt`. A stopped wait leaves the read running.
+    fn wait(&self, halt: Option<&Halt>) -> std::io::Result<(Arc<KeyDb>, ParseStats)> {
+        let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(done) = outcome.as_ref() {
+                return done
+                    .db
+                    .clone()
+                    .map_err(|(kind, reason)| std::io::Error::new(kind, reason));
+            }
+            outcome = match halt {
+                Some(halt) if halt.is_cancelled() => return Err(Error::Halted.into()),
+                Some(_) => {
+                    self.finished
+                        .wait_timeout(outcome, WORKER_POLL_SLICE)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self
+                    .finished
+                    .wait(outcome)
+                    .unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+}
+
+impl StreamOutcome {
+    fn read(path: &Path) -> Self {
+        let failed = |e: std::io::Error| (e.kind(), e.to_string());
+        match std::fs::File::open(path) {
+            Ok(file) => Self {
+                opened: true,
+                db: KeyDb::load_counted(file, path)
+                    .map(|(db, stats)| (Arc::new(db), stats))
+                    .map_err(failed),
+            },
+            Err(e) => Self {
+                opened: false,
+                db: Err(failed(e)),
+            },
+        }
+    }
 }
 
 /// A [`KeySource`] backed by a local `keydb.cfg` file.
@@ -142,8 +234,9 @@ struct Inner {
     // so there's nothing for concurrent readers to win. Poisoning recovers
     // rather than propagates — a panic elsewhere must not poison every lookup.
     cache: Mutex<Option<CacheEntry>>,
-    // Held across the read: two concurrent readers would split a stream's bytes.
-    stream: Mutex<Option<StreamEntry>>,
+    // Held only to find or start the one read (two readers would split a stream's bytes), never
+    // while waiting for it: a lookup must be able to stop.
+    stream: Mutex<Option<Arc<StreamRead>>>,
     // Cache MISSES (real reads+parses). The only honest way to assert the
     // cache from a test, since timing is flaky and the parsed value is
     // identical either way.
@@ -170,6 +263,7 @@ impl Inner {
 
     fn invalidate(&self) {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -242,9 +336,10 @@ impl KeydbSource {
         self
     }
 
-    // The whole parse of a keydb that cannot be seeked, read on first use. `None` for a regular
-    // file, a directory or a path that cannot be examined: the index path handles those.
-    fn stream_db(&self) -> std::io::Result<Option<Arc<KeyDb>>> {
+    // The whole parse of a keydb that cannot be seeked, read on first use; `halt` ends the wait
+    // for it with `Halted`. `None` for a regular file, a directory or a path that cannot be
+    // examined: the index path handles those.
+    fn stream_db(&self, halt: Option<&Halt>) -> std::io::Result<Option<Arc<KeyDb>>> {
         let inner = &*self.inner;
         // Stat before open: opening a drained FIFO again would block for a writer.
         let Ok(meta) = std::fs::metadata(&inner.path) else {
@@ -255,36 +350,27 @@ impl KeydbSource {
         }
         let stamp = FileStamp::of(&meta);
         let id = (stamp.dev, stamp.ino, meta.created().ok());
-        let mut guard = inner.stream.lock().unwrap_or_else(|e| e.into_inner());
-        let kept = guard.as_ref().filter(|entry| entry.id == id);
-        let read = match kept.map(|entry| entry.read.clone()) {
-            Some(read) => read,
-            None => {
-                // A failed open consumed nothing, so it is not remembered.
-                let file = std::fs::File::open(&inner.path)?;
-                let read = KeyDb::load_counted(file, &inner.path)
-                    .map(|(db, stats)| (Arc::new(db), stats))
-                    .map_err(|e| (e.kind(), e.to_string()));
-                inner.parses.fetch_add(1, Ordering::Relaxed);
-                *guard = Some(StreamEntry {
-                    id,
-                    read: read.clone(),
-                });
-                read
+        let read = {
+            let mut kept = inner.stream.lock().unwrap_or_else(|e| e.into_inner());
+            match kept.as_ref() {
+                Some(read) if read.id == id && !read.is_retryable() => read.clone(),
+                _ => {
+                    let read = StreamRead::start(id, &inner.path)?;
+                    inner.parses.fetch_add(1, Ordering::Relaxed);
+                    *kept = Some(read.clone());
+                    read
+                }
             }
         };
-        match read {
-            Ok((db, stats)) => {
-                self.emit_parse_stats(&stats);
-                Ok(Some(db))
-            }
-            Err((kind, reason)) => Err(std::io::Error::new(kind, reason)),
-        }
+        let (db, stats) = read.wait(halt)?;
+        self.emit_parse_stats(&stats);
+        Ok(Some(db))
     }
 
     // Every host cert in the keydb, best first.
     fn ranked_host_certs(&self) -> std::io::Result<Vec<HostCert>> {
-        if let Some(db) = self.stream_db()? {
+        // No ctx, so no Stop to honour.
+        if let Some(db) = self.stream_db(None)? {
             return Ok(db.host_certs_ranked());
         }
         let (index, _) = self.cached_index()?;
@@ -367,7 +453,7 @@ impl KeydbSource {
 
     // Resolve `ctx` against the keydb file (see `resolve_entry`).
     fn resolve_indexed(&self, ctx: &dyn ResolveCtx) -> std::io::Result<KeydbResolution> {
-        if let Some(db) = self.stream_db()? {
+        if let Some(db) = self.stream_db(ctx.halt())? {
             return Ok(Self::resolve_from(&db, ctx));
         }
         let (index, entry) = self.lookup(ctx.disc_hash())?;
@@ -380,9 +466,9 @@ impl KeydbSource {
         ))
     }
 
-    /// Drop the cached parse, and the shared source's for the same path when that is a
-    /// different source. Called after this source WRITES the file, so the next lookup
-    /// through either re-reads it without depending on mtime resolution.
+    /// Drop the cached parse or kept stream, and the shared source's for the same path when
+    /// that is a different source. Called after this source WRITES the file, so the next
+    /// lookup through either re-reads it without depending on mtime resolution.
     fn invalidate_cache(&self) {
         self.inner.invalidate();
         if let Some(shared) = shared_inner(&self.inner.path)
@@ -401,8 +487,11 @@ impl KeydbSource {
 
     // Turn a load failure into this source's verdict: MISSING is benign (None); everything
     // else is logged with its reason (io errors never carry row text) and surfaced as an
-    // error, not silently reported as "no key".
+    // error, not silently reported as "no key". A Stop is not a failure of the keydb.
     fn load_failure(&self, e: &std::io::Error) -> Option<Error> {
+        if libfreemkv::error::is_halt(e) {
+            return Some(Error::Halted);
+        }
         match e.kind() {
             std::io::ErrorKind::NotFound => None,
             std::io::ErrorKind::InvalidData => {
@@ -430,11 +519,11 @@ impl KeydbSource {
     }
 
     /// Validate, decompress (zip / gz / plain) and crash-safely persist raw keydb bytes to
-    /// THIS source's own [`path`](Self::path), which the caller chose (CLI `--keydb`, the
-    /// service path). The text must hold at least one recognisable keydb entry and is capped
-    /// at [`MAX_KEYDB_BYTES`] (decompression-bomb guard); it is written by sibling temp,
-    /// fsync, rename and parent-folder fsync. Existing sibling files are left alone,
-    /// including old temporaries that may still belong to another writer.
+    /// THIS source's own path, which the caller chose (CLI `--keydb`, the service path). The
+    /// text must hold at least one recognisable keydb entry and is capped at 128 MiB
+    /// (decompression-bomb guard); it is written by sibling temp, fsync, rename and
+    /// parent-folder fsync. Existing sibling files are left alone, including old temporaries
+    /// that may still belong to another writer.
     pub fn save(&self, bytes: &[u8]) -> Result<UpdateResult, Error> {
         let text = if bytes.starts_with(b"PK\x03\x04") {
             extract_zip(bytes)?

@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- A keydb path that cannot be seeked (a pipe, process substitution, `/dev/stdin` or a FIFO) works again: it is read once and later lookups answer from memory. Since 1.8.11 a disc that had a row failed with "keydb.cfg could not be read".
+- A keydb path that cannot be seeked (a pipe, process substitution, `/dev/stdin` or a FIFO) works again: it is read once, later lookups answer from memory, and Stop ends a lookup that is still waiting for the pipe. Since 1.8.11 a disc that had a row failed with "keydb.cfg could not be read".
 - The log line for a keydb that cannot be loaded now includes the reason.
 - `save()` counts a first row behind a UTF-8 BOM, so a keydb holding only that row is no longer refused.
 

@@ -1,10 +1,10 @@
 //! AACS Key Database parsing — KEYDB.cfg format.
 //!
-//! Byte-faithful copy of libfreemkv's `aacs::keydb` parser, relocated so the
-//! keydb.cfg format lives with the key sources that consume it. The parsing
-//! logic is identical; the only deviation is [`KeyDb::load`], which returns a
-//! standalone [`std::io::Result`] here instead of `libfreemkv::error::Result`
-//! (so the format crate carries no dependency on libfreemkv's error type).
+//! The one parser, serialiser and set of row rules for the format. It started as a copy of
+//! libfreemkv's `aacs::keydb`, which is gone; there is no original to keep it in step with.
+//! [`crate::KeydbSource`] and its line index run the same row checks as [`KeyDb::parse`], so a
+//! change to which rows load belongs here. [`KeyDb::load`] returns a plain
+//! [`std::io::Result`], not libfreemkv's error type.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -218,13 +218,6 @@ impl ParseStats {
     }
 }
 
-// True when `line` opens a per-disc row. Matches `0x`/`0X` case-insensitively
-// (like `parse_hex`) so an uppercase row isn't silently dropped. Shared with
-// `KeydbSource::save`, whose entry count must match what this parser accepts.
-pub(crate) fn is_disc_entry_line(line: &str) -> bool {
-    (line.starts_with("0x") || line.starts_with("0X")) && line.contains(" = ")
-}
-
 /// True when `line` is a row `KeyDb::parse` would actually ACCEPT into the db: a disc row, or a
 /// DK/PK/HC/HC2 row its real parser accepts, not merely one carrying the right prefix.
 /// `KeydbSource::save`'s "won't persist unparseable content" guard counts entries with THIS,
@@ -232,7 +225,7 @@ pub(crate) fn is_disc_entry_line(line: &str) -> bool {
 pub(crate) fn is_parseable_entry_line(line: &str) -> bool {
     let mut keys = GlobalKeys::default();
     match dispatch_line(line, &mut keys, &mut ParseStats::default()) {
-        Some(row) => is_disc_entry_line(row) && KeyDb::parse_disc_entry(row).is_some(),
+        Some(row) => KeyDb::parse_disc_entry(row).is_some(),
         None => {
             !keys.device_keys.is_empty()
                 || !keys.processing_keys.is_empty()
@@ -332,9 +325,8 @@ pub(crate) fn dispatch_line<'a>(
         return None;
     }
 
-    // Gate on the `0x` PREFIX alone (not `is_disc_entry_line`, which also
-    // needs " = "): the caller COUNTS a malformed `0x…` row as rejected, never
-    // silently dropping it.
+    // Gate on the `0x` PREFIX alone, not the ` = ` a disc row also needs: the caller COUNTS a
+    // malformed `0x…` row as rejected, never silently dropping it.
     (line.starts_with("0x") || line.starts_with("0X")).then_some(line)
 }
 
@@ -402,7 +394,7 @@ impl KeyDb {
     /// Parse a KEYDB.cfg file from a string.
     ///
     /// Lines the parser cannot use are counted and summarised in ONE
-    /// `tracing::warn!` (see [`ParseStats`]) — they are never dropped silently.
+    /// `tracing::warn!` — they are never dropped silently.
     pub fn parse(data: &str) -> Self {
         let (db, stats) = Self::parse_counted(data);
         stats.log();
