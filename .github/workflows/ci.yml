@@ -170,7 +170,7 @@ jobs:
   # freemkv crates as path packages, which `--locked` can't satisfy.
   coverage:
     needs: resolve-msrv
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',coverage,') && '["self-hosted","linux-arm","dispatch:ram=3G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v7
         with:
