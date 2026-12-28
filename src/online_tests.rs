@@ -2530,6 +2530,17 @@ fn the_logged_address_kinds_tell_a_local_filter_from_the_internet() {
         kinds(&["169.254.1.2", "fe80::1", "fd00::1"]),
         "local network"
     );
+    // The private IPv4 ranges and the addresses just outside them, built from their octets.
+    for (ip, kind) in [
+        ([10, 0, 0, 5], "local network"),
+        ([172, 16, 0, 1], "local network"),
+        ([172, 31, 255, 1], "local network"),
+        ([172, 32, 0, 1], "internet"),
+        ([192, 168, 0, 1], "local network"),
+        ([192, 167, 0, 1], "internet"),
+    ] {
+        assert_eq!(kinds(&[&IpAddr::from(ip).to_string()]), kind, "{ip:?}");
+    }
     assert_eq!(kinds(&["100.64.0.1"]), "carrier NAT or VPN");
     assert_eq!(kinds(&["100.128.0.1", "2606:4700::1"]), "internet");
     assert_eq!(kinds(&["1.1.1.1", "fd00::1"]), "internet, local network");
