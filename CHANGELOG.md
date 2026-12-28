@@ -9,6 +9,7 @@
 ### Fixed
 
 - A Stop ends the wait for host certificates from a keydb on a pipe.
+- **A Stop ends the wait for a keydb on a network share that does not answer.** The lookup used to hold the scan or rip until the share came back.
 
 ## [1.8.14] — 2026-12-28
 

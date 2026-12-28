@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 
 use crate::uks_from_vuk;
 use libfreemkv::aacs::derive::{derive_media_key_from_dk, derive_media_key_from_pk, derive_vuk};
@@ -213,6 +213,12 @@ impl StreamOutcome {
     }
 }
 
+// What a lookup read: a pipe's whole parse, or the file's index and the disc's row.
+enum KeydbRead {
+    Stream(Arc<KeyDb>),
+    File(Arc<KeydbIndex>, Option<Box<DiscEntry>>),
+}
+
 /// A [`KeySource`] backed by a local `keydb.cfg` file.
 ///
 /// For a regular file the cache is an index, not the parsed map: the global rows plus each
@@ -376,13 +382,44 @@ impl KeydbSource {
         Ok(Some(db))
     }
 
-    // Every host cert in the keydb, best first; `halt` ends the wait for a stream.
-    fn ranked_host_certs(&self, halt: Option<&Halt>) -> std::io::Result<Vec<HostCert>> {
-        if let Some(db) = self.stream_db(halt)? {
-            return Ok(db.host_certs_ranked());
+    // Run `read` with `halt` watching: a file on a share that does not answer blocks every
+    // call on it, so the caller leaves the read on its own thread and returns `Halted`.
+    fn stoppable<T: Send + 'static>(
+        &self,
+        halt: Option<&Halt>,
+        read: impl FnOnce(&Self, Option<&Halt>) -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        let Some(halt) = halt else {
+            return read(self, None);
+        };
+        let (tx, rx) = mpsc::channel();
+        let (source, stop) = (self.clone(), halt.clone());
+        std::thread::Builder::new()
+            .name("keysource-keydb".into())
+            .spawn(move || tx.send(read(&source, Some(&stop))))?;
+        loop {
+            if halt.is_cancelled() {
+                return Err(Error::Halted.into());
+            }
+            match rx.recv_timeout(WORKER_POLL_SLICE) {
+                Ok(answer) => return answer,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(std::io::Error::other("the keydb reader panicked"));
+                }
+            }
         }
-        let (index, _) = self.cached_index()?;
-        Ok(rank_host_certs(&index.keys.host_certs))
+    }
+
+    // Every host cert in the keydb, best first; `halt` ends the wait for the file.
+    fn ranked_host_certs(&self, halt: Option<&Halt>) -> std::io::Result<Vec<HostCert>> {
+        self.stoppable(halt, |source, halt| {
+            if let Some(db) = source.stream_db(halt)? {
+                return Ok(db.host_certs_ranked());
+            }
+            let (index, _) = source.cached_index()?;
+            Ok(rank_host_certs(&index.keys.host_certs))
+        })
     }
 
     // The keydb index, from cache when unchanged (errors mirror KeyDb::load), plus the open
@@ -461,17 +498,26 @@ impl KeydbSource {
 
     // Resolve `ctx` against the keydb file (see `resolve_entry`).
     fn resolve_indexed(&self, ctx: &dyn ResolveCtx) -> std::io::Result<KeydbResolution> {
-        if let Some(db) = self.stream_db(ctx.halt())? {
-            return Ok(Self::resolve_from(&db, ctx));
-        }
-        let (index, entry) = self.lookup(ctx.disc_hash())?;
-        Ok(Self::resolve_entry(
-            entry.as_ref(),
-            index.entries(),
-            &index.keys.processing_keys,
-            &index.keys.device_keys,
-            ctx,
-        ))
+        let hash = ctx.disc_hash().to_string();
+        let read = self.stoppable(ctx.halt(), move |source, halt| {
+            Ok(match source.stream_db(halt)? {
+                Some(db) => KeydbRead::Stream(db),
+                None => {
+                    let (index, entry) = source.lookup(&hash)?;
+                    KeydbRead::File(index, entry.map(Box::new))
+                }
+            })
+        })?;
+        Ok(match read {
+            KeydbRead::Stream(db) => Self::resolve_from(&db, ctx),
+            KeydbRead::File(index, entry) => Self::resolve_entry(
+                entry.as_deref(),
+                index.entries(),
+                &index.keys.processing_keys,
+                &index.keys.device_keys,
+                ctx,
+            ),
+        })
     }
 
     /// Drop the cached parse or kept stream, and the shared source's for the same path when
