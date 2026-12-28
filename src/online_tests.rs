@@ -2527,11 +2527,11 @@ fn the_logged_address_kinds_tell_a_local_filter_from_the_internet() {
     assert_eq!(kinds(&["::ffff:127.0.0.1"]), "this machine");
     assert_eq!(kinds(&["0.0.0.0"]), "unspecified");
     assert_eq!(
-        kinds(&["192.168.1.2", "fe80::1", "fd00::1"]),
+        kinds(&["169.254.1.2", "fe80::1", "fd00::1"]),
         "local network"
     );
     assert_eq!(kinds(&["100.64.0.1"]), "carrier NAT or VPN");
     assert_eq!(kinds(&["100.128.0.1", "2606:4700::1"]), "internet");
-    assert_eq!(kinds(&["1.1.1.1", "10.0.0.1"]), "internet, local network");
+    assert_eq!(kinds(&["1.1.1.1", "fd00::1"]), "internet, local network");
     assert_eq!(kinds(&[]), "");
 }

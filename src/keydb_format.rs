@@ -654,12 +654,9 @@ impl KeyDb {
         }
         let mut out = String::new();
 
-        // Host certs (AACS 1.0): | HC | HOST_PRIV_KEY 0x.. | HOST_CERT 0x.. ; Revoked in MKBv<N>
-        // AACS 2.0 credentials ride a sibling `| HC2 |` line; emit it too so a
-        // round-trip through `to_keydb_cfg` never silently drops v2 host certs.
-        // A cert with only an AACS 2.0 half is an `| HC2 |` row alone (an `HC` row with no
-        // cert does not parse). Those go first: behind an `HC` row with no v2 half the
-        // parser would give the credential to that row.
+        // AACS 1.0: | HC | HOST_PRIV_KEY 0x.. | HOST_CERT 0x.. ; Revoked in MKBv<N>, its 2.0 half
+        // on an `| HC2 |` line after it. A cert with only that half goes first: behind an `HC`
+        // row without one, the parser would give it to that row.
         let (hc2_only, with_v1): (Vec<_>, Vec<_>) = self.host_certs.iter().partition(|hc| {
             hc.cert.certificate.is_empty()
                 && hc.cert.private_key_v2.is_some()

@@ -1465,12 +1465,11 @@ fn interpret_reply(
             return Err(Error::KeyServiceBadReply);
         }
     };
-    // `UK` is an ARRAY of hex keys — one for the base Unit Key, or an
-    // ordered forensic-index set. Array position tags each key (i -> index
-    // i+1). A bare string is still accepted for backward compatibility.
-    // `malformed`: `UK` or `VUK` is there but unreadable, so a lack of keys is the service's
-    // fault, not a miss. `null` counts as not there.
+    // `UK` or `VUK` is there but unreadable: a lack of keys is then the service's fault, not a
+    // miss. `null` counts as not there.
     let mut malformed = false;
+    // `UK` is an ARRAY of hex keys: the base Unit Key, or an ordered forensic-index set whose
+    // position tags each key (i -> index i+1). A bare string is an older form.
     if let Some(uk) = json.get("UK").filter(|v| !v.is_null()) {
         let mut out = Vec::new();
         if let Some(s) = uk.as_str() {
