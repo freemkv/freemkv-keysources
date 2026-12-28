@@ -2392,3 +2392,51 @@ fn a_stored_vuk_is_backed_by_the_stored_media_key() {
     ];
     assert_eq!(got, want);
 }
+
+// The scan's host-certificate read stops like a lookup does, and the read goes on.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_the_wait_for_host_certs_from_a_stream() {
+    let path = scratch("fifo-cert-stop").join("keydb.cfg");
+    make_fifo(&path);
+    let src = KeydbSource::new(&path);
+    let stopped = {
+        let src = src.clone();
+        bounded(move || {
+            let halt = libfreemkv::Halt::new();
+            let stop = halt.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                stop.cancel();
+            });
+            KeySource::host_certs_with_halt(&src, None, Some(&halt))
+        })
+    };
+    assert!(matches!(stopped, Err(Error::Halted)));
+
+    let body = format!(
+        "| HC | HOST_PRIV_KEY 0x{} | HOST_CERT 0x{}\n",
+        "00".repeat(20),
+        "00".repeat(92)
+    );
+    feed(&path, body.as_bytes());
+    let (certs, parses) = bounded(move || {
+        let halt = libfreemkv::Halt::new();
+        (
+            KeySource::host_certs_with_halt(&src, None, Some(&halt)),
+            src.parse_count(),
+        )
+    });
+    assert_eq!(certs.expect("not stopped").len(), 1);
+    assert_eq!(parses, 1);
+}
+
+// An unusable keydb is no certificate, as without a token; only a Stop is an error.
+#[test]
+fn an_unusable_keydb_gives_no_host_cert_and_no_error() {
+    let path = scratch("cert-unusable").join("keydb.cfg");
+    std::fs::write(&path, [0xffu8, 0xfe]).unwrap();
+    let halt = libfreemkv::Halt::new();
+    let certs = KeySource::host_certs_with_halt(&KeydbSource::new(&path), None, Some(&halt));
+    assert!(certs.expect("not a Stop").is_empty());
+}

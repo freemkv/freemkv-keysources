@@ -145,6 +145,19 @@ impl KeySource for MultiSource {
             .collect()
     }
 
+    // The same union under a Stop: each inner source gets the token, and its `Halted` ends it.
+    fn host_certs_with_halt(
+        &self,
+        mkb: Option<u32>,
+        halt: Option<&libfreemkv::Halt>,
+    ) -> Result<Vec<libfreemkv::aacs::types::HostCert>, libfreemkv::Error> {
+        let mut certs = Vec::new();
+        for s in &self.sources {
+            certs.extend(s.host_certs_with_halt(mkb, halt)?);
+        }
+        Ok(certs)
+    }
+
     fn label(&self) -> &'static str {
         "multi"
     }

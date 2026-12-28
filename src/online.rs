@@ -794,6 +794,8 @@ pub struct OnlineSource {
     /// KU-K1 (J15): whether the most recent `query` failure was transport-class
     /// (`DecodeReachability::Transport`). Reset on every success.
     last_failure_transport: AtomicBool,
+    /// Set once the connection test has followed a 404 to a key request.
+    token_checked: Arc<AtomicBool>,
     #[cfg(test)]
     test_net: Option<TestNet>,
 }
@@ -841,6 +843,7 @@ impl OnlineSource {
             secret,
             agent: Arc::new(Mutex::new(None)),
             last_failure_transport: AtomicBool::new(false),
+            token_checked: Arc::default(),
             #[cfg(test)]
             test_net: None,
         }
@@ -898,6 +901,7 @@ impl OnlineSource {
             agents: self.agent.clone(),
             halt: Halt::new(),
             progress: None,
+            token_checked: self.token_checked.clone(),
             #[cfg(test)]
             test_net: self.test_net.clone(),
         };
@@ -998,6 +1002,7 @@ impl OnlineSource {
             agents: self.agent.clone(),
             halt: halt.clone(),
             progress: ctx.progress().cloned(),
+            token_checked: self.token_checked.clone(),
             #[cfg(test)]
             test_net: self.test_net.clone(),
         };
@@ -1032,6 +1037,8 @@ struct PostJob {
     /// §2.7, T29: bumped on every body byte moved and at answer; held `busy()`
     /// for the call's duration. `None` when the ctx carries no `Liveness`.
     progress: Option<Liveness>,
+    /// The source's `token_checked`.
+    token_checked: Arc<AtomicBool>,
     #[cfg(test)]
     test_net: Option<TestNet>,
 }
@@ -1049,9 +1056,50 @@ impl PostJob {
         (answer, take_last_decode_reachability())
     }
 
-    fn post(self) -> Result<Vec<UnitKey>, Error> {
+    fn post(mut self) -> Result<Vec<UnitKey>, Error> {
         let (sent, elapsed_ms) = self.send()?;
-        interpret_reply(sent, &self.title_keys, elapsed_ms)
+        let not_found = matches!(sent, Err(ureq::Error::StatusCode(404)));
+        let answer = interpret_reply(sent, &self.title_keys, elapsed_ms);
+        if not_found {
+            self.check_token_after_404();
+        }
+        answer
+    }
+
+    // A rejected token can get the same 404 as an unknown disc, so the connection test is
+    // sent, once per source. It only logs: the miss and its reachability stand.
+    fn check_token_after_404(&mut self) {
+        if self.halt.is_cancelled() || self.token_checked.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.body = serde_json::json!({ "check": true });
+        let reachability = LAST_DECODE_REACHABILITY.with(std::cell::Cell::get);
+        let checked = self
+            .send()
+            .and_then(|(sent, elapsed_ms)| interpret_check(sent, elapsed_ms));
+        LAST_DECODE_REACHABILITY.with(|c| c.set(reachability));
+        match checked {
+            Ok(KeyserverAnswer::TokenAccepted) => tracing::info!(
+                target: "freemkv::keysource",
+                phase = "keyserver_post",
+                "the key service accepted the token: it has no key for this disc"
+            ),
+            Ok(KeyserverAnswer::TokenNotConfirmed(status)) => tracing::warn!(
+                target: "freemkv::keysource",
+                phase = "keyserver_post",
+                http_status = status,
+                "the key service did not confirm the token, so a missing, wrong or expired \
+                 token may be why it gave no key (or it does not know the connection test)"
+            ),
+            // A Stop: the caller has its own `Halted`.
+            Err(Error::Halted) => {}
+            Err(e) => tracing::warn!(
+                target: "freemkv::keysource",
+                phase = "keyserver_post",
+                error_code = e.code(),
+                "the token could not be tested after the 404; the answer stays \"no key\""
+            ),
+        }
     }
 
     // The round-trip and how long it took; `Err` when nothing was sent. The caller has passed

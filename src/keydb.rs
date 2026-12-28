@@ -367,10 +367,9 @@ impl KeydbSource {
         Ok(Some(db))
     }
 
-    // Every host cert in the keydb, best first.
-    fn ranked_host_certs(&self) -> std::io::Result<Vec<HostCert>> {
-        // No ctx, so no Stop to honour.
-        if let Some(db) = self.stream_db(None)? {
+    // Every host cert in the keydb, best first; `halt` ends the wait for a stream.
+    fn ranked_host_certs(&self, halt: Option<&Halt>) -> std::io::Result<Vec<HostCert>> {
+        if let Some(db) = self.stream_db(halt)? {
             return Ok(db.host_certs_ranked());
         }
         let (index, _) = self.cached_index()?;
@@ -587,12 +586,20 @@ impl KeydbSource {
     /// Best first ([`crate::KeyDb::host_certs_ranked`]): this is what the scan-options
     /// builder hands the live-drive handshake as `DriveCredentials`.
     pub fn host_certs(&self) -> Vec<HostCert> {
-        // No error channel here (the scan-options builder wants a list), so
-        // the failure can only be LOGGED — but it must not be invisible.
-        self.ranked_host_certs().unwrap_or_else(|e| {
-            let _ = self.load_failure(&e);
-            Vec::new()
-        })
+        // With no token there is no Stop to report.
+        self.host_certs_or_halted(None).unwrap_or_default()
+    }
+
+    // `host_certs` under `halt`. A keydb that cannot be used is logged, never invisible, and
+    // yields no certificate; only a Stop is an error.
+    fn host_certs_or_halted(&self, halt: Option<&Halt>) -> Result<Vec<HostCert>, Error> {
+        match self.ranked_host_certs(halt) {
+            Ok(certs) => Ok(certs),
+            Err(e) => match self.load_failure(&e) {
+                Some(Error::Halted) => Err(Error::Halted),
+                _ => Ok(Vec::new()),
+            },
+        }
     }
 
     // Return terminal Unit Keys from a parsed keydb without I/O.
@@ -988,6 +995,15 @@ impl KeySource for KeydbSource {
     fn host_certs(&self, _mkb: Option<u32>) -> Vec<HostCert> {
         // The inherent method: same list, failures logged.
         KeydbSource::host_certs(self)
+    }
+
+    // The same list; a Stop ends the wait for a pipe keydb as `Halted`.
+    fn host_certs_with_halt(
+        &self,
+        _mkb: Option<u32>,
+        halt: Option<&Halt>,
+    ) -> Result<Vec<HostCert>, Error> {
+        self.host_certs_or_halted(halt)
     }
 
     // Keyed by disc hash, not by samples: asked once per resolve, not per

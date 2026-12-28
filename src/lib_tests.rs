@@ -279,3 +279,33 @@ fn multi_resolve_failure_beats_a_miss_matched_or_not() {
         .unwrap();
     assert!(!r.matched && r.keys.is_empty() && r.store_entries.is_none());
 }
+
+// A source whose certificate read was stopped.
+struct StoppedCerts;
+impl KeySource for StoppedCerts {
+    fn get_unit_keys(&self, _ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, libfreemkv::Error> {
+        Ok(Vec::new())
+    }
+    fn host_certs_with_halt(
+        &self,
+        _mkb: Option<u32>,
+        halt: Option<&libfreemkv::Halt>,
+    ) -> Result<Vec<HostCert>, libfreemkv::Error> {
+        assert!(halt.is_some(), "the composition forwards the token");
+        Err(libfreemkv::Error::Halted)
+    }
+}
+
+#[test]
+fn multi_source_forwards_the_stop_to_every_host_cert_source() {
+    let halt = libfreemkv::Halt::new();
+    let union = MultiSource::new(vec![boxed(vec![cert(0x01)]), boxed(vec![cert(0x02)])]);
+    let certs = union.host_certs_with_halt(None, Some(&halt)).unwrap();
+    assert_eq!(certs.len(), 2);
+
+    let stopped = MultiSource::new(vec![boxed(vec![cert(0x01)]), Box::new(StoppedCerts)]);
+    assert!(matches!(
+        stopped.host_certs_with_halt(None, Some(&halt)),
+        Err(libfreemkv::Error::Halted)
+    ));
+}
