@@ -116,7 +116,33 @@ fn split_authority(url: &str) -> Result<(String, u16), (GuardFail, String)> {
     if host.is_empty() {
         return Err((GuardFail::Config, "URL has no host".into()));
     }
+    // The HTTP client's own parser, so a URL that passes here is one it will send to.
+    if url.parse::<Uri>().is_err() {
+        return Err((
+            GuardFail::Config,
+            "URL contains a character that is not allowed".into(),
+        ));
+    }
     Ok((host, port))
+}
+
+/// `text` as pasted into a settings field, without what a paste brings along and no URL or
+/// token holds: line breaks, control and invisible formatting characters anywhere, and
+/// white space at either end.
+pub fn clean_pasted(text: &str) -> String {
+    let invisible = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    };
+    let kept: String = text.chars().filter(|c| !invisible(*c)).collect();
+    kept.trim().to_string()
+}
+
+// Whether `token` can go into the `Authorization` header: visible ASCII only (RFC 6750 §2.1
+// allows less). An empty one is sent as no header at all.
+fn token_is_sendable(token: &str) -> bool {
+    token.bytes().all(|b| b.is_ascii_graphic())
 }
 
 // Host lookups started, for the tests that prove a check made none.
@@ -258,7 +284,7 @@ impl From<(GuardFail, String)> for KeyserverUrlRejection {
 /// lookup (and its guard) runs at the first query, on the source's worker. That query is
 /// Stop-aware (`ctx.halt()`, ST-K1b, J10); this static check itself opens no socket.
 pub fn check_keyserver_url_static(url: &str) -> Result<(), KeyserverUrlRejection> {
-    let (host, _) = split_authority(url).map_err(KeyserverUrlRejection::from)?;
+    let (host, _) = split_authority(&clean_pasted(url)).map_err(KeyserverUrlRejection::from)?;
     let literal = host.trim_start_matches('[').trim_end_matches(']');
     match literal.parse::<IpAddr>() {
         Ok(ip) if is_blocked_ip(ip) => Err(KeyserverUrlRejection::from((
@@ -272,7 +298,9 @@ pub fn check_keyserver_url_static(url: &str) -> Result<(), KeyserverUrlRejection
 /// [`validate_keyserver_url`] with a typed verdict: [`KeyserverUrlFault::Temporary`] only when
 /// the host lookup failed, so a caller can keep the source and retry at request time.
 pub fn check_keyserver_url(url: &str) -> Result<(), KeyserverUrlRejection> {
-    resolve_and_guard(url).map(|_| ()).map_err(Into::into)
+    resolve_and_guard(&clean_pasted(url))
+        .map(|_| ())
+        .map_err(Into::into)
 }
 
 // ureq's `ResolvedSocketAddrs` is a fixed 16-slot array; `push`ing a 17th
@@ -328,6 +356,16 @@ impl<In: Transport> Connector<In> for IdleConnector {
         _details: &ConnectionDetails,
         chained: Option<In>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
+        if let Some(inner) = &chained {
+            let wire = on_wire(|w| w.connected = true);
+            tracing::info!(
+                target: "freemkv::keysource",
+                phase = "keyserver_post",
+                tls = inner.is_tls(),
+                elapsed_ms = wire.elapsed_ms(),
+                "connected to the key service"
+            );
+        }
         Ok(chained.map(|inner| IdleTransport {
             inner,
             idle: self.idle,
@@ -355,6 +393,93 @@ thread_local! {
     // reuses one connector across queries whose ctx.progress() differs.
     static ACTIVE_QUERY_PROGRESS: std::cell::RefCell<Option<Liveness>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// How far the request in flight on this thread got: what tells a refused connection from
+/// a cut upload from an answer that never came.
+#[derive(Debug, Clone, Copy, Default)]
+struct Wire {
+    started: Option<std::time::Instant>,
+    /// The body's size; the headers sent with it are not counted.
+    body_bytes: u64,
+    /// A new connection was made, TLS included.
+    connected: bool,
+    /// Bytes written, headers included.
+    sent: u64,
+    /// The first byte of the answer arrived.
+    answered: bool,
+}
+
+thread_local! {
+    static WIRE: std::cell::Cell<Wire> = const {
+        std::cell::Cell::new(Wire {
+            started: None,
+            body_bytes: 0,
+            connected: false,
+            sent: 0,
+            answered: false,
+        })
+    };
+}
+
+// Changes this thread's `Wire` and returns it as it then is.
+fn on_wire(change: impl FnOnce(&mut Wire)) -> Wire {
+    WIRE.with(|cell| {
+        let mut w = cell.get();
+        change(&mut w);
+        cell.set(w);
+        w
+    })
+}
+
+/// Upload progress is logged once per this many bytes.
+const UPLOAD_LOG_STEP: u64 = 1024 * 1024;
+
+impl Wire {
+    fn elapsed_ms(&self) -> u64 {
+        self.started.map_or(0, |t| t.elapsed().as_millis() as u64)
+    }
+
+    // A pooled connection is used without a new `connect`, so bytes sent prove one too.
+    fn was_connected(&self) -> bool {
+        self.connected || self.sent > 0
+    }
+
+    // Where a failed request stopped, for the log.
+    fn stage(&self) -> &'static str {
+        match self {
+            w if !w.was_connected() => "connecting",
+            w if w.answered => "reading the answer",
+            w if w.sent < w.body_bytes => "uploading the request",
+            _ => "waiting for the answer",
+        }
+    }
+
+    // The upload's log lines for a write of `amount` bytes, already counted in `sent`.
+    fn log_upload(&self, amount: u64) {
+        let before = self.sent.saturating_sub(amount);
+        if self.body_bytes == 0 || before >= self.body_bytes {
+            return;
+        }
+        if self.sent >= self.body_bytes {
+            tracing::info!(
+                target: "freemkv::keysource",
+                phase = "keyserver_post",
+                body_bytes = self.body_bytes,
+                elapsed_ms = self.elapsed_ms(),
+                "request uploaded; waiting for the key service's answer"
+            );
+        } else if before / UPLOAD_LOG_STEP != self.sent / UPLOAD_LOG_STEP {
+            tracing::debug!(
+                target: "freemkv::keysource",
+                phase = "keyserver_post",
+                sent_bytes = self.sent,
+                body_bytes = self.body_bytes,
+                elapsed_ms = self.elapsed_ms(),
+                "uploading to the key service"
+            );
+        }
+    }
 }
 
 // Bump this thread's active query Liveness, if `PostJob::post` set one; a no-op
@@ -398,6 +523,7 @@ impl<In: Transport> Transport for IdleTransport<In> {
         // §2.7, T29: "bumps it on every byte moved."
         if result.is_ok() && amount > 0 {
             bump_active_progress();
+            on_wire(|w| w.sent = w.sent.saturating_add(amount as u64)).log_upload(amount as u64);
         }
         result
     }
@@ -411,6 +537,16 @@ impl<In: Transport> Transport for IdleTransport<In> {
         };
         let progressed = self.inner.await_input(within(timeout, bound))?;
         if progressed {
+            if self.awaiting_reply {
+                let wire = on_wire(|w| w.answered = true);
+                tracing::info!(
+                    target: "freemkv::keysource",
+                    phase = "keyserver_post",
+                    sent_bytes = wire.sent,
+                    elapsed_ms = wire.elapsed_ms(),
+                    "the key service started to answer"
+                );
+            }
             self.awaiting_reply = false;
             // §2.7, T29: "bumps it on every byte moved."
             bump_active_progress();
@@ -629,10 +765,22 @@ fn pinned_agent(
 }
 
 impl OnlineSource {
+    /// `base_url` and `secret` are taken as [`clean_pasted`] leaves them.
     pub fn new(base_url: impl Into<String>, secret: impl Into<String>) -> Self {
+        let (pasted_url, pasted_secret) = (base_url.into(), secret.into());
+        let (base_url, secret) = (clean_pasted(&pasted_url), clean_pasted(&pasted_secret));
+        if base_url != pasted_url || secret != pasted_secret {
+            tracing::info!(
+                target: "freemkv::keysource",
+                url_bytes_removed = pasted_url.len() - base_url.len(),
+                token_bytes_removed = pasted_secret.len() - secret.len(),
+                "removed spaces, line breaks or invisible characters pasted with the \
+                 key-service URL or token"
+            );
+        }
         Self {
-            base_url: base_url.into(),
-            secret: secret.into(),
+            base_url,
+            secret,
             agent: Arc::new(Mutex::new(None)),
             last_failure_transport: AtomicBool::new(false),
             #[cfg(test)]
@@ -643,6 +791,63 @@ impl OnlineSource {
     #[cfg(test)]
     fn agent_for(&self, pinned: Vec<SocketAddr>) -> Arc<ureq::Agent> {
         pinned_agent(&self.agent, pinned)
+    }
+
+    // Refuses a URL or token no request can be made with, before anything is read or sent.
+    fn check_config(&self) -> Result<(), Error> {
+        // The body carries base64 key material and, when configured, a replayable bearer
+        // token: never over plaintext.
+        if !self.base_url.starts_with("https://") {
+            tracing::error!(
+                target: "freemkv::keysource",
+                error_code = Error::KeyServiceUrlInvalid.code(),
+                "key-service URL is not https:// — refusing to send key material \
+                 and credentials in cleartext; the service was NOT asked about this disc \
+                 (fix the URL scheme), which is not the same as this disc having no key"
+            );
+            return Err(Error::KeyServiceUrlInvalid);
+        }
+        if !token_is_sendable(&self.secret) {
+            tracing::error!(
+                target: "freemkv::keysource",
+                error_code = Error::KeyServiceTokenInvalid.code(),
+                token_chars = self.secret.chars().count(),
+                bad_chars = self.secret.chars().filter(|c| !c.is_ascii_graphic()).count(),
+                "key-service token holds characters no token has (a space or a non-ASCII \
+                 character); the service was NOT asked (paste the token again)"
+            );
+            return Err(Error::KeyServiceTokenInvalid);
+        }
+        Ok(())
+    }
+
+    /// Sends the service a small request with the token and no disc data. `Err` is the
+    /// failure a rip would get; the service must know the request to confirm the token.
+    pub fn test_connection(&self) -> Result<KeyserverAnswer, Error> {
+        tracing::info!(
+            target: "freemkv::keysource",
+            has_token = !self.secret.is_empty(),
+            token_chars = self.secret.len(),
+            "testing the key-service connection"
+        );
+        self.check_config()?;
+        let job = PostJob {
+            url: self.base_url.clone(),
+            secret: self.secret.clone(),
+            body: serde_json::json!({ "check": true }),
+            title_keys: TitleKeysCtx(None),
+            agents: self.agent.clone(),
+            halt: Halt::new(),
+            progress: None,
+            #[cfg(test)]
+            test_net: self.test_net.clone(),
+        };
+        let answer = job
+            .send()
+            .and_then(|(sent, elapsed_ms)| interpret_check(sent, elapsed_ms));
+        // A test asks about no disc, so it leaves no verdict for the next lookup to read.
+        clear_decode_reachability();
+        answer
     }
 
     // The server-resolved Unit Keys for this disc: one round-trip, returning a terminal `UK` or
@@ -656,17 +861,7 @@ impl OnlineSource {
         if self.base_url.is_empty() {
             return Ok(Vec::new());
         }
-        // Refuse to transmit over plaintext: the body carries base64 key material and, when
-        // configured, a replayable bearer token. `Err`, not `Ok(empty)`
-        if !self.base_url.starts_with("https://") {
-            tracing::error!(
-                target: "freemkv::keysource",
-                "key-service URL is not https:// — refusing to send key material \
-                 and credentials in cleartext; the service was NOT asked about this disc \
-                 (fix the URL scheme), which is not the same as this disc having no key"
-            );
-            return Err(Error::KeyServiceUnavailable);
-        }
+        self.check_config()?;
         // A pending Stop returns before any disc material is read or encoded (up to 64 MiB).
         if halt.is_cancelled() {
             return Err(Error::Halted);
@@ -722,6 +917,17 @@ impl OnlineSource {
         {
             body["title"] = serde_json::Value::String(label.to_string());
         }
+        tracing::info!(
+            target: "freemkv::keysource",
+            phase = "keyserver_request",
+            key_file_bytes = ctx.unit_key_ro().len(),
+            mkb_bytes = mkb.len(),
+            samples = n,
+            has_vid = ctx.vid().is_some(),
+            has_token = !self.secret.is_empty(),
+            token_chars = self.secret.len(),
+            "key-service request prepared"
+        );
         // Everything below touches the network, so it runs on a worker; the body and the
         // title keys (for a VUK reply) are read here, on the caller's thread.
         let job = PostJob {
@@ -784,6 +990,13 @@ impl PostJob {
     }
 
     fn post(self) -> Result<Vec<UnitKey>, Error> {
+        let (sent, elapsed_ms) = self.send()?;
+        interpret_reply(sent, &self.title_keys, elapsed_ms)
+    }
+
+    // The round-trip and how long it took; `Err` when nothing was sent. The caller has passed
+    // `OnlineSource::check_config`.
+    fn send(&self) -> Result<(Sent, u64), Error> {
         #[cfg(test)]
         let guarded = match &self.test_net {
             Some(t) => (t.resolve)(),
@@ -799,8 +1012,9 @@ impl PostJob {
                 phase = "keyserver_dns",
                 ok = g.is_ok(),
                 addrs = g.as_ref().map(|a| a.len()).unwrap_or(0),
+                ipv6 = g.as_ref().map_or(0, |a| a.iter().filter(|a| a.is_ipv6()).count()),
                 elapsed_ms = t0.elapsed().as_millis() as u64,
-                "key-service host resolved"
+                "key-service host lookup finished"
             );
             g
         };
@@ -815,10 +1029,11 @@ impl PostJob {
                 tracing::warn!(
                     target: "freemkv::keysource",
                     phase = "keyserver_post",
+                    error_code = Error::KeyServiceHostNotFound.code(),
                     "key-service host did not resolve (DNS failure or timeout); \
                      the service is unreachable, not out of keys"
                 );
-                return Err(Error::KeyServiceUnavailable);
+                return Err(Error::KeyServiceHostNotFound);
             }
             Err((GuardFail::Config, _)) => {
                 // Log THAT the URL was rejected, never WHY (the message names the address).
@@ -826,11 +1041,11 @@ impl PostJob {
                 tracing::error!(
                     target: "freemkv::keysource",
                     phase = "keyserver_post",
+                    error_code = Error::KeyServiceUrlInvalid.code(),
                     "key-service URL failed the address guard — the service was NOT asked about this disc; \
                      this is a standing misconfiguration (fix the URL), not a disc without a key"
                 );
-                // Borrows transient E7028 pending a 70xx config code upstream.
-                return Err(Error::KeyServiceUnavailable);
+                return Err(Error::KeyServiceUrlInvalid);
             }
         };
         #[cfg(test)]
@@ -854,11 +1069,65 @@ impl PostJob {
         }
         // Begin/end around the round-trip, bounded only by the stall bounds of
         // `hardened_agent`. SECURITY: never log `body` — it carries base64 key material.
-        tracing::info!(target: "freemkv::keysource", phase = "keyserver_post", "begin");
+        let body = self.body.to_string();
+        tracing::info!(
+            target: "freemkv::keysource",
+            phase = "keyserver_post",
+            body_bytes = body.len(),
+            "begin"
+        );
         let post_t0 = std::time::Instant::now();
-        let sent = req.send_json(self.body);
-        interpret_reply(sent, &self.title_keys, post_t0.elapsed().as_millis() as u64)
+        on_wire(|w| {
+            *w = Wire {
+                started: Some(post_t0),
+                body_bytes: body.len() as u64,
+                ..Wire::default()
+            };
+        });
+        let sent = req
+            .header("Content-Type", "application/json")
+            .send(body.as_bytes());
+        Ok((sent, post_t0.elapsed().as_millis() as u64))
     }
+}
+
+/// What the HTTP client made of one POST.
+type Sent = Result<ureq::http::Response<ureq::Body>, ureq::Error>;
+
+/// What a key service said to [`OnlineSource::test_connection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyserverAnswer {
+    /// It accepted the token (HTTP 204).
+    TokenAccepted,
+    /// It answered with this HTTP status, which says nothing for certain about the token: a
+    /// bad token, or a service that does not know the test request.
+    TokenNotConfirmed(u16),
+}
+
+// The answer to a test request. Only the status counts; a body is not read.
+fn interpret_check(sent: Sent, elapsed_ms: u64) -> Result<KeyserverAnswer, Error> {
+    let status = match sent {
+        Ok(r) => r.status().as_u16(),
+        Err(ureq::Error::StatusCode(code @ (401 | 403 | 429 | 500..=599))) => {
+            return Err(http_failure(code, elapsed_ms));
+        }
+        Err(ureq::Error::StatusCode(code)) => code,
+        Err(e) => return Err(send_failure(&e, elapsed_ms)),
+    };
+    let answer = match status {
+        204 => KeyserverAnswer::TokenAccepted,
+        code => KeyserverAnswer::TokenNotConfirmed(code),
+    };
+    tracing::info!(
+        target: "freemkv::keysource",
+        phase = "keyserver_post",
+        http_status = status,
+        elapsed_ms,
+        ?answer,
+        "key-service test answered"
+    );
+    Ok(answer)
 }
 
 /// The reachability outcome of a single online `/decode` POST — the raw signal
@@ -917,15 +1186,99 @@ fn classify_http_status(code: u16) -> Error {
     match code {
         401 | 403 => Error::KeyServiceUnauthorized,
         429 => Error::KeyServiceRateLimited,
+        _ => Error::KeyServiceServerError,
+    }
+}
+
+// Logs an HTTP status that is a failure of the service, and returns its error.
+fn http_failure(code: u16, elapsed_ms: u64) -> Error {
+    let err = classify_http_status(code);
+    tracing::warn!(
+        target: "freemkv::keysource",
+        phase = "keyserver_post",
+        http_status = code,
+        error_code = err.code(),
+        elapsed_ms,
+        "key service returned an HTTP error; no ANSWER from online (not a missing key)"
+    );
+    err
+}
+
+// The error of a request that got no HTTP status, by what failed and how far it got.
+fn classify_send_error(e: &ureq::Error, wire: Wire) -> Error {
+    use std::io::ErrorKind;
+    use ureq::Error as U;
+    match e {
+        // Refused by the HTTP client before a connection: the token was checked already.
+        U::Http(_) | U::BadUri(_) | U::RequireHttpsOnly(_) => Error::KeyServiceUrlInvalid,
+        U::HostNotFound => Error::KeyServiceHostNotFound,
+        U::Tls(_) | U::Rustls(_) | U::TlsRequired => Error::KeyServiceTls,
+        // rustls reports a failed handshake (an untrusted certificate) through this kind.
+        U::Io(io) if io.kind() == ErrorKind::InvalidData => Error::KeyServiceTls,
+        U::Timeout(_) if wire.was_connected() => Error::KeyServiceTimeout,
+        U::Io(io) if io.kind() == ErrorKind::TimedOut && wire.was_connected() => {
+            Error::KeyServiceTimeout
+        }
+        U::Protocol(_) | U::LargeResponseHeader(..) => Error::KeyServiceBadReply,
+        // ureq's enum is non_exhaustive; what is left all means no connection, or a cut one.
         _ => Error::KeyServiceUnavailable,
     }
+}
+
+// What failed, for the log: the error's type names only, never a text that could hold the
+// host, its address or a header.
+fn failure_label(e: &ureq::Error) -> String {
+    let names = |debug: String| -> String {
+        debug
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '(')
+            .take(80)
+            .collect()
+    };
+    match e {
+        ureq::Error::Io(io) => {
+            let inner = io.get_ref().map(|i| names(format!("{i:?}")));
+            let os = io.raw_os_error().map(|n| format!(" os={n}"));
+            format!(
+                "Io({:?}) {}{}",
+                io.kind(),
+                inner.unwrap_or_default(),
+                os.unwrap_or_default()
+            )
+            .trim_end()
+            .to_string()
+        }
+        other => names(format!("{other:?}")),
+    }
+}
+
+// Logs a request that got no HTTP status, records it as unreachable unless it was never
+// sent, and returns its error.
+fn send_failure(e: &ureq::Error, elapsed_ms: u64) -> Error {
+    let wire = on_wire(|_| ());
+    let err = classify_send_error(e, wire);
+    if !matches!(err, Error::KeyServiceUrlInvalid) {
+        record_decode_reachability(DecodeReachability::Transport);
+    }
+    tracing::warn!(
+        target: "freemkv::keysource",
+        phase = "keyserver_post",
+        error_code = err.code(),
+        cause = %failure_label(e),
+        stage = wire.stage(),
+        sent_bytes = wire.sent,
+        body_bytes = wire.body_bytes,
+        elapsed_ms,
+        "key-service request failed; no ANSWER from online (not a missing key)"
+    );
+    err
 }
 
 // Turn the raw key-service POST outcome into this source's answer. Split
 // out of `query` so the reply -> verdict mapping is testable WITHOUT a
 // network. SECURITY: logs status/byte-count/labels only — never `body`.
 fn interpret_reply(
-    sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    sent: Sent,
     ctx: &dyn ResolveCtx,
     elapsed_ms: u64,
 ) -> Result<Vec<UnitKey>, Error> {
@@ -939,66 +1292,39 @@ fn interpret_reply(
             bump_active_progress();
             r
         }
-        Err(e) => {
-            // A 4xx/5xx is still an ANSWER (record its status); a transport
-            // error is not (record `Transport`).
-            let outcome = match &e {
-                ureq::Error::StatusCode(code) => DecodeReachability::Status(*code),
-                _ => DecodeReachability::Transport,
-            };
-            // An HTTP error status is still an answer (§2.7, T29); a transport
-            // failure never got one, so it never bumps.
-            if matches!(outcome, DecodeReachability::Status(_)) {
-                bump_active_progress();
-            }
-            record_decode_reachability(outcome);
+        Err(ureq::Error::StatusCode(code)) => {
+            // A 4xx/5xx is still an ANSWER (§2.7, T29): record its status.
+            bump_active_progress();
+            record_decode_reachability(DecodeReachability::Status(code));
             // A definitive miss is an answer for these samples, not a dead source.
             // In particular, FMTS 422 means this phase is not held: the resolver
             // must still be able to ask the same source about the other phase.
-            if let ureq::Error::StatusCode(code @ (404 | 422)) = e {
+            if matches!(code, 404 | 422) {
                 tracing::info!(
                     target: "freemkv::keysource",
                     phase = "keyserver_post",
                     http_status = code,
                     elapsed_ms,
-                    "key service has no key for these samples"
+                    "{}",
+                    if code == 422 {
+                        "key service has no key for these samples"
+                    } else {
+                        "key service gave no key and no reason (404); some services answer \
+                         this way to a missing, wrong or expired token"
+                    }
                 );
                 return Ok(Vec::new());
             }
-            // 401/403/429/5xx demand different operator actions; collapsing
-            // them is why a 502 was read as "no key". Each arm RETURNS the
-            // classified error, never an empty vec, so it survives past here.
-            return Err(match e {
-                ureq::Error::StatusCode(code) => {
-                    let err = classify_http_status(code);
-                    tracing::warn!(
-                        target: "freemkv::keysource",
-                        phase = "keyserver_post",
-                        http_status = code,
-                        error_code = err.code(),
-                        elapsed_ms,
-                        "key service returned an HTTP error; no ANSWER from online (not a missing key)"
-                    );
-                    err
-                }
-                // ureq 3's non_exhaustive transport-error enum (`Io`, `Timeout`,
-                // `Tls`, ...) all mean the same thing here — nothing answered —
-                // so a catch-all stays correct as the enum grows.
-                _ => {
-                    tracing::warn!(
-                        target: "freemkv::keysource",
-                        phase = "keyserver_post",
-                        elapsed_ms,
-                        "key service unreachable (connect/timeout/TLS); no ANSWER from online (not a missing key)"
-                    );
-                    Error::KeyServiceUnavailable
-                }
-            });
+            // 401/403/429/5xx demand different operator actions; collapsing them is why a
+            // 502 was read as "no key".
+            return Err(http_failure(code, elapsed_ms));
         }
+        Err(e) => return Err(send_failure(&e, elapsed_ms)),
     };
     tracing::info!(
         target: "freemkv::keysource",
         phase = "keyserver_post",
+        http_status = resp.status().as_u16(),
         elapsed_ms,
         "end"
     );
@@ -1010,22 +1336,22 @@ fn interpret_reply(
         .as_reader()
         .take(MAX_RESPONSE_BYTES as u64 + 1)
         .read_to_end(&mut buf);
-    if read.is_err() {
+    if let Err(e) = read {
         // Per spec, stop-design-v5 T16: "no bytes moved" for 60 s → "`Transport` reachability".
         // A reply that stops mid-body never finished answering.
-        record_decode_reachability(DecodeReachability::Transport);
+        return Err(send_failure(&ureq::Error::from(e), elapsed_ms));
     }
-    if read.is_err() || buf.len() > MAX_RESPONSE_BYTES {
-        // Length only — never the body, which carries base64 key material.
-        // A truncated / over-cap body is the service failing mid-answer: the
-        // question went unanswered, so this is a source failure, not a miss.
+    if buf.len() > MAX_RESPONSE_BYTES {
+        // Length only — never the body, which carries base64 key material. The question
+        // went unanswered, so this is a source failure, not a miss.
         tracing::warn!(
             target: "freemkv::keysource",
             phase = "keyserver_post",
+            error_code = Error::KeyServiceBadReply.code(),
             cap = MAX_RESPONSE_BYTES,
-            "key-service reply was unreadable or over the size cap; no ANSWER from online"
+            "key-service reply was over the size cap; no ANSWER from online"
         );
-        return Err(Error::KeyServiceUnavailable);
+        return Err(Error::KeyServiceBadReply);
     }
     let json: serde_json::Value = match serde_json::from_slice(&buf) {
         Ok(j) => j,
@@ -1036,9 +1362,11 @@ fn interpret_reply(
             tracing::warn!(
                 target: "freemkv::keysource",
                 phase = "keyserver_post",
+                error_code = Error::KeyServiceBadReply.code(),
+                reply_bytes = buf.len(),
                 "key-service reply was not valid JSON; no ANSWER from online"
             );
-            return Err(Error::KeyServiceUnavailable);
+            return Err(Error::KeyServiceBadReply);
         }
     };
     // `UK` is an ARRAY of hex keys — one for the base Unit Key, or an
@@ -1071,10 +1399,16 @@ fn interpret_reply(
                     keys = arr.len(),
                     "key-service returned a malformed key in the UK set; rejecting the whole reply"
                 );
-                return Err(Error::KeyServiceUnavailable);
+                return Err(Error::KeyServiceBadReply);
             }
         }
         if !out.is_empty() {
+            tracing::info!(
+                target: "freemkv::keysource",
+                phase = "keyserver_post",
+                keys = out.len(),
+                "key service returned keys"
+            );
             return Ok(out);
         }
     }

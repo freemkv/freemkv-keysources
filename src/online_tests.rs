@@ -412,7 +412,7 @@ fn http_5xx_is_a_source_failure_not_a_missing_key() {
         let out = interpret_reply(Err(ureq::Error::StatusCode(status)), &BareCtx, 7);
         assert_eq!(
             out.expect_err("a 5xx must not look like an answer").code(),
-            libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+            libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR,
             "HTTP {status} must report the service as unavailable"
         );
     }
@@ -439,9 +439,9 @@ fn http_status_maps_to_the_operator_action() {
         (401, libfreemkv::error::E_KEY_SERVICE_UNAUTHORIZED),
         (403, libfreemkv::error::E_KEY_SERVICE_UNAUTHORIZED),
         (429, libfreemkv::error::E_KEY_SERVICE_RATE_LIMITED),
-        (500, libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE),
-        (502, libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE),
-        (400, libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE),
+        (500, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
+        (502, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
+        (400, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
     ];
     for (status, want) in cases {
         assert_eq!(
@@ -551,7 +551,7 @@ fn unparseable_reply_is_a_source_failure() {
         interpret_reply(Ok(reply(200, "<html>gateway error</html>")), &BareCtx, 1)
             .expect_err("non-JSON is not an answer")
             .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+        libfreemkv::error::E_KEY_SERVICE_BAD_REPLY,
     );
     // A malformed element in the UK set rejects the whole reply (a partial
     // forensic set silently omits an index) — also a service fault.
@@ -566,7 +566,7 @@ fn unparseable_reply_is_a_source_failure() {
         )
         .expect_err("a malformed key in the set is not an answer")
         .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+        libfreemkv::error::E_KEY_SERVICE_BAD_REPLY,
     );
 }
 
@@ -784,7 +784,7 @@ fn cleartext_http_url_is_refused_before_anything_is_sent() {
         src.get_unit_keys(&ctx)
             .expect_err("refusing to ask is a source failure, never a miss")
             .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+        libfreemkv::error::E_KEY_SERVICE_URL_INVALID,
         "an http:// key-service URL must be refused, not sent — and reported"
     );
 }
@@ -846,7 +846,7 @@ fn over_cap_reply_is_rejected_and_an_at_cap_reply_still_parses() {
         interpret_reply(Ok(reply(200, &over)), &BareCtx, 1)
             .expect_err("an over-cap body must not be treated as an answer")
             .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+        libfreemkv::error::E_KEY_SERVICE_BAD_REPLY,
     );
 
     // EXACTLY at the cap, and valid: still read and still answered. Padded
@@ -900,7 +900,7 @@ fn query_with_a_mistyped_port_reports_a_failure_not_a_miss() {
         src.get_unit_keys(&ctx)
             .expect_err("a config fault means the service was never asked — never Ok(empty)")
             .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+        libfreemkv::error::E_KEY_SERVICE_URL_INVALID,
     );
 }
 
@@ -920,7 +920,7 @@ fn query_against_a_guard_blocked_address_reports_a_failure_not_a_miss() {
         src.get_unit_keys(&ctx)
             .expect_err("a blocked address means the service was never asked")
             .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+        libfreemkv::error::E_KEY_SERVICE_URL_INVALID,
     );
 }
 
@@ -938,7 +938,7 @@ fn get_fmts_indexes_shares_the_same_query_path() {
         src.get_fmts_indexes(&ctx)
             .expect_err("a blocked address means the service was never asked")
             .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+        libfreemkv::error::E_KEY_SERVICE_URL_INVALID,
     );
 }
 
@@ -956,7 +956,7 @@ fn query_against_an_unresolvable_host_reports_unreachable_as_a_failure() {
         src.get_unit_keys(&ctx)
             .expect_err("an unresolvable host means the service was never asked")
             .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+        libfreemkv::error::E_KEY_SERVICE_HOST_NOT_FOUND,
     );
 }
 
@@ -993,7 +993,7 @@ fn query_assembles_vid_and_title_before_the_address_guard_runs() {
         src.get_unit_keys(&VidTitleCtx)
             .expect_err("a blocked address means the service was never asked")
             .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+        libfreemkv::error::E_KEY_SERVICE_URL_INVALID,
     );
 }
 
@@ -1381,7 +1381,7 @@ fn slot_cap_waits_halt_aware() {
     for q in first_four.into_iter().chain([fifth]) {
         assert_eq!(
             q.join().expect("query").expect_err("unreachable").code(),
-            libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE
+            libfreemkv::error::E_KEY_SERVICE_HOST_NOT_FOUND
         );
     }
     assert_eq!(
@@ -1415,7 +1415,7 @@ fn stalled_response_body_times_out_on_idle() {
     let took = t0.elapsed();
     assert_eq!(
         out.expect_err("a stalled reply is no answer").code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE
+        libfreemkv::error::E_KEY_SERVICE_TIMEOUT
     );
     assert!(
         took <= T_IDLE + Duration::from_secs(1),
@@ -1485,7 +1485,7 @@ fn await_first_byte_budget_expires_without_first_byte() {
     let took = t0.elapsed();
     assert_eq!(
         out.expect_err("no first byte is no answer").code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE
+        libfreemkv::error::E_KEY_SERVICE_TIMEOUT
     );
     assert!(
         took >= floor,
@@ -2109,7 +2109,7 @@ fn a_reply_one_byte_over_the_cap_is_rejected_even_if_the_prefix_is_valid() {
         interpret_reply(Ok(reply(200, &over)), &BareCtx, 1)
             .expect_err("over-cap is never an answer")
             .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+        libfreemkv::error::E_KEY_SERVICE_BAD_REPLY,
     );
 }
 
@@ -2169,4 +2169,171 @@ fn the_request_carries_a_trimmed_title_only_when_nonempty() {
             serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
         assert_eq!(body.get("title").and_then(|t| t.as_str()), want);
     }
+}
+
+// ── Pasted settings, the connection test, and one code per failure ─────
+
+// A line break pasted with the token or the URL used to fail every request before it was
+// sent, and was reported as an outage (E7028).
+#[test]
+fn a_pasted_line_break_or_space_does_not_stop_the_request() {
+    let addr = stub_server(Stub::Answer(200));
+    let mut src = OnlineSource::new(
+        "\u{feff} https://paste.test/keys\r\n",
+        " s3c\nr3t\u{200b}\n",
+    );
+    assert_eq!(src.base_url, "https://paste.test/keys");
+    assert_eq!(src.secret, "s3cr3t");
+    src.test_net = Some(TestNet {
+        resolve: Arc::new(move || Ok(vec![addr])),
+        post_url: "http://paste.test/keys".into(),
+        idle: T_IDLE,
+    });
+    assert_eq!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap(), Vec::new());
+    assert!(check_keyserver_url_static(" https://8.8.8.8/keys\n").is_ok());
+}
+
+// Neither is a transport failure: nothing was sent, so `resolve` must not retry for a minute.
+#[test]
+fn a_url_or_token_that_cannot_be_sent_has_its_own_code_and_no_request() {
+    use libfreemkv::error as c;
+    for (url, token, want) in [
+        (
+            "https://keyserver.test/a b",
+            "tok",
+            c::E_KEY_SERVICE_URL_INVALID,
+        ),
+        (
+            "https://keyserver.test/k",
+            "to ken",
+            c::E_KEY_SERVICE_TOKEN_INVALID,
+        ),
+        (
+            "https://keyserver.test/k",
+            "tok\u{2026}",
+            c::E_KEY_SERVICE_TOKEN_INVALID,
+        ),
+    ] {
+        let src = OnlineSource::new(url, token);
+        let err = src
+            .get_unit_keys(&ctx_with_mkb(0))
+            .expect_err("never asked");
+        assert_eq!(err.code(), want, "{url} {token}");
+        assert!(!src.last_failure_was_transport(), "{url} {token}");
+        assert_eq!(take_last_decode_reachability(), None, "{url} {token}");
+        assert_eq!(src.test_connection().unwrap_err().code(), want);
+    }
+}
+
+// Each way a request can end without an HTTP status has its own code.
+#[test]
+fn a_failed_request_is_told_apart_by_what_failed() {
+    use libfreemkv::error as c;
+    use std::io::{Error as Io, ErrorKind as K};
+    let connected = Wire {
+        connected: true,
+        ..Wire::default()
+    };
+    let io = |kind| ureq::Error::Io(Io::from(kind));
+    for (e, wire, want) in [
+        (
+            io(K::ConnectionRefused),
+            Wire::default(),
+            c::E_KEY_SERVICE_UNAVAILABLE,
+        ),
+        (
+            io(K::ConnectionReset),
+            connected,
+            c::E_KEY_SERVICE_UNAVAILABLE,
+        ),
+        (io(K::InvalidData), Wire::default(), c::E_KEY_SERVICE_TLS),
+        (ureq::Error::Tls("x"), Wire::default(), c::E_KEY_SERVICE_TLS),
+        (
+            ureq::Error::HostNotFound,
+            Wire::default(),
+            c::E_KEY_SERVICE_HOST_NOT_FOUND,
+        ),
+        (io(K::TimedOut), connected, c::E_KEY_SERVICE_TIMEOUT),
+        (
+            io(K::TimedOut),
+            Wire::default(),
+            c::E_KEY_SERVICE_UNAVAILABLE,
+        ),
+        (
+            ureq::Error::BadUri("x".into()),
+            Wire::default(),
+            c::E_KEY_SERVICE_URL_INVALID,
+        ),
+    ] {
+        assert_eq!(classify_send_error(&e, wire).code(), want, "{e:?}");
+    }
+}
+
+// The log names the kind of failure, never a text that could hold the host or the token.
+#[test]
+fn the_logged_cause_holds_no_host_or_text() {
+    let secret = std::io::Error::other("key.example refused s3cr3t");
+    assert_eq!(failure_label(&ureq::Error::Io(secret)), "Io(Other)");
+    let uri = ureq::Error::BadUri("https://key.example".into());
+    assert_eq!(failure_label(&uri), "BadUri(");
+}
+
+#[test]
+fn a_failure_names_how_far_the_request_got() {
+    let at = |connected, sent, answered| Wire {
+        body_bytes: 10,
+        connected,
+        sent,
+        answered,
+        ..Wire::default()
+    };
+    assert_eq!(at(false, 0, false).stage(), "connecting");
+    assert_eq!(at(true, 4, false).stage(), "uploading the request");
+    assert_eq!(at(true, 99, false).stage(), "waiting for the answer");
+    assert_eq!(at(true, 99, true).stage(), "reading the answer");
+}
+
+// The test request reaches the service with the token, so a rip's failure shows up here too.
+#[test]
+fn the_connection_test_reports_what_the_service_said() {
+    use libfreemkv::error as c;
+    for (status, want) in [
+        (204, Ok(KeyserverAnswer::TokenAccepted)),
+        (404, Ok(KeyserverAnswer::TokenNotConfirmed(404))),
+        (200, Ok(KeyserverAnswer::TokenNotConfirmed(200))),
+        (401, Err(c::E_KEY_SERVICE_UNAUTHORIZED)),
+        (429, Err(c::E_KEY_SERVICE_RATE_LIMITED)),
+        (503, Err(c::E_KEY_SERVICE_SERVER_ERROR)),
+    ] {
+        let sent = if status < 300 {
+            Ok(reply(status, ""))
+        } else {
+            Err(ureq::Error::StatusCode(status))
+        };
+        let got = interpret_check(sent, 1).map_err(|e| e.code());
+        assert_eq!(got, want, "HTTP {status}");
+    }
+}
+
+#[test]
+fn the_connection_test_sends_no_disc_data() {
+    let (addr, request) = body_capture_stub();
+    let src = source_via("check.test", T_IDLE, move || Ok(vec![addr]));
+    assert_eq!(
+        src.test_connection().unwrap(),
+        KeyserverAnswer::TokenNotConfirmed(200)
+    );
+    assert_eq!(request.recv().unwrap(), r#"{"check":true}"#);
+
+    let refused: SocketAddr = ([127, 0, 0, 1], 1).into();
+    let src = source_via("check2.test", T_IDLE, move || Ok(vec![refused]));
+    assert_eq!(
+        src.test_connection().unwrap_err().code(),
+        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        take_last_decode_reachability(),
+        None,
+        "a test leaves no verdict"
+    );
 }

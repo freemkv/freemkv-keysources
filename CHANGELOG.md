@@ -2,9 +2,19 @@
 
 ## [1.8.14] — UNRELEASED
 
+### Added
+
+- `OnlineSource::test_connection` sends the key service a small request with the token and no disc data, and says whether the token was accepted. `clean_pasted` removes line breaks and invisible characters from pasted text.
+- The log says how far a key-service request got: host found, connected, bytes sent, sent in full, answered; and for a failure its code, its cause and the stage it stopped at. It never names the service or the token.
+
 ### Changed
 
-- Carry the 1.8.14 unified release version; no code changes.
+- A key-service failure has its own code instead of E7028 for all of them: an unusable URL (E7035) or token (E7036), host not found (E7037), no secure connection (E7038), no answer in time (E7039), an error of the service's own (E7040), an unreadable answer (E7041). E7028 is left for a connection that was refused or cut.
+- A request that could not be sent at all is no longer tried again for a minute.
+
+### Fixed
+
+- **A line break or invisible character pasted with the key service's URL or token:** no request was ever sent, and each lookup failed with E7028 as if the service were down. Such characters are now left out.
 
 ## [1.8.13] — 2026-12-25
 
