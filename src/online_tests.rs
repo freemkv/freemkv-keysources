@@ -2535,3 +2535,125 @@ fn the_logged_address_kinds_tell_a_local_filter_from_the_internet() {
     assert_eq!(kinds(&["1.1.1.1", "fd00::1"]), "internet, local network");
     assert_eq!(kinds(&[]), "");
 }
+
+// ── A 404 to a key request: one connection test says whether the token is good ──
+
+/// A key service answering one request per connection with the next of `statuses` (0: never
+/// answers). It keeps each request's body; once the list is used up it refuses connections.
+fn scripted_service(statuses: &'static [u16]) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let requests = seen.clone();
+    std::thread::spawn(move || {
+        for &status in statuses {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut body = vec![0u8; read_head(&mut sock)];
+            let _ = sock.read_exact(&mut body);
+            requests
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
+            if status == 0 {
+                std::thread::sleep(STUB_HOLD);
+                return;
+            }
+            let body = if status == 200 { "{}" } else { "" };
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let _ = sock.flush();
+        }
+    });
+    (addr, seen)
+}
+
+const CHECK_BODY: &str = r#"{"check":true}"#;
+
+#[test]
+fn a_404_is_followed_by_one_connection_test_per_source() {
+    let (addr, seen) = scripted_service(&[404, 204, 404, 404]);
+    let src = source_via("tok404a.test", T_IDLE, move || Ok(vec![addr]));
+    for _ in 0..2 {
+        assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
+        assert_eq!(
+            take_last_decode_reachability(),
+            Some(DecodeReachability::Status(404))
+        );
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "two key requests and one test");
+    assert_eq!(seen[1], CHECK_BODY);
+    assert_ne!(seen[2], CHECK_BODY);
+}
+
+// Whatever becomes of the test, the answer stays the miss the service gave.
+#[test]
+fn a_connection_test_that_does_not_confirm_the_token_keeps_the_miss() {
+    for (host, statuses) in [
+        ("tok404b.test", &[404, 404][..]),
+        ("tok404c.test", &[404, 401][..]),
+        ("tok404d.test", &[404, 503][..]),
+        // No second connection: the test itself fails to connect.
+        ("tok404e.test", &[404][..]),
+    ] {
+        let (addr, seen) = scripted_service(statuses);
+        let resolves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = resolves.clone();
+        let src = source_via(host, T_IDLE, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![addr])
+        });
+        let keys = src.get_unit_keys(&ctx_with_mkb(0));
+        assert!(keys.expect("still a miss").is_empty(), "{host}");
+        assert_eq!(resolves.load(Ordering::SeqCst), 2, "{host}: the test ran");
+        assert_eq!(seen.lock().unwrap().len(), statuses.len(), "{host}");
+        assert!(!src.last_failure_was_transport(), "{host}");
+        assert_eq!(
+            take_last_decode_reachability(),
+            Some(DecodeReachability::Status(404)),
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn only_a_404_adds_a_request() {
+    for (host, status) in [("tok422.test", 422u16), ("tok200.test", 200)] {
+        let (addr, seen) = scripted_service(if status == 422 {
+            &[422, 204]
+        } else {
+            &[200, 204]
+        });
+        let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
+        assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 1, "HTTP {status}");
+    }
+}
+
+#[test]
+fn a_stop_during_the_connection_test_is_a_stop() {
+    let (addr, seen) = scripted_service(&[404, 0]);
+    let src = source_via("tok404s.test", T_STOP_IDLE, move || Ok(vec![addr]));
+    let halt = Halt::new();
+    let canceller = {
+        let (halt, seen) = (halt.clone(), seen.clone());
+        std::thread::spawn(move || {
+            eventually(Duration::from_secs(1), || seen.lock().unwrap().len() == 2);
+            halt.cancel();
+        })
+    };
+    let out = src.query_with(&ctx_with_mkb(0), &halt);
+    canceller.join().expect("canceller");
+    assert_eq!(
+        out.expect_err("stopped, not a miss").code(),
+        libfreemkv::error::E_HALTED
+    );
+}
