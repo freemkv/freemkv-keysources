@@ -2513,3 +2513,25 @@ fn a_lookup_that_never_runs_frees_its_slot() {
     drop(never_run);
     assert!(!DNS_INFLIGHT.lock().unwrap().contains_key(&host));
 }
+
+#[test]
+fn the_logged_address_kinds_tell_a_local_filter_from_the_internet() {
+    let kinds = |ips: &[&str]| {
+        let addrs: Vec<SocketAddr> = ips
+            .iter()
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 443))
+            .collect();
+        address_kinds(&addrs)
+    };
+    assert_eq!(kinds(&["127.0.0.1", "::1"]), "this machine");
+    assert_eq!(kinds(&["::ffff:127.0.0.1"]), "this machine");
+    assert_eq!(kinds(&["0.0.0.0"]), "unspecified");
+    assert_eq!(
+        kinds(&["192.168.1.2", "fe80::1", "fd00::1"]),
+        "local network"
+    );
+    assert_eq!(kinds(&["100.64.0.1"]), "carrier NAT or VPN");
+    assert_eq!(kinds(&["100.128.0.1", "2606:4700::1"]), "internet");
+    assert_eq!(kinds(&["1.1.1.1", "10.0.0.1"]), "internet, local network");
+    assert_eq!(kinds(&[]), "");
+}

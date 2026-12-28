@@ -625,6 +625,26 @@ fn hardened_agent_with(pinned: Vec<SocketAddr>, idle: Duration) -> ureq::Agent {
     )
 }
 
+// Where `addrs` lead, for the log: a filter that answers the service's name with this machine
+// or the local network makes every connection fail at once.
+fn address_kinds(addrs: &[SocketAddr]) -> String {
+    let kind = |ip: IpAddr| match ip.to_canonical() {
+        ip if ip.is_loopback() => "this machine",
+        ip if ip.is_unspecified() => "unspecified",
+        IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => "local network",
+        // RFC 6598 shared space: a carrier's NAT, or a VPN such as Tailscale.
+        IpAddr::V4(v4) if v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64 => {
+            "carrier NAT or VPN"
+        }
+        IpAddr::V6(v6) if v6.is_unique_local() || v6.is_unicast_link_local() => "local network",
+        _ => "internet",
+    };
+    let mut kinds: Vec<&str> = addrs.iter().map(|a| kind(a.ip())).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds.join(", ")
+}
+
 #[cfg(test)]
 type TestResolve = Arc<dyn Fn() -> Result<Vec<SocketAddr>, (GuardFail, String)> + Send + Sync>;
 
@@ -1046,12 +1066,13 @@ impl PostJob {
         let guarded = {
             let t0 = std::time::Instant::now();
             let g = resolve_and_guard(&self.url);
-            // Count only: the addresses themselves are never logged.
+            // Count and kind only: the addresses themselves are never logged.
             tracing::info!(
                 target: "freemkv::keysource",
                 phase = "keyserver_dns",
                 ok = g.is_ok(),
                 addrs = g.as_ref().map(|a| a.len()).unwrap_or(0),
+                kinds = %g.as_ref().map(|a| address_kinds(a)).unwrap_or_default(),
                 ipv6 = g.as_ref().map_or(0, |a| a.iter().filter(|a| a.is_ipv6()).count()),
                 elapsed_ms = t0.elapsed().as_millis() as u64,
                 "key-service host lookup finished"
