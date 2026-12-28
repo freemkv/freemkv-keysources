@@ -5,7 +5,7 @@
 ### Added
 
 - `OnlineSource::test_connection` sends the key service a small request with the token and no disc data, and says whether the token was accepted. `clean_pasted` removes line breaks and invisible characters from pasted text.
-- The log says how far a key-service request got: host found, connected, bytes sent, sent in full, answered; and for a failure its code, its cause and the stage it stopped at, or that nothing was sent and whether the URL or the token was at fault. It gives the length of the URL and the token, never the text.
+- The log says how far a key-service request got: host found, connected, bytes sent, sent in full, answered; and for a failure its code, its cause and the stage it stopped at, or that nothing was sent and whether the URL or the token was at fault. It gives the length of the URL and the token, never the text. The host lookup says whether the name leads to the internet, the local network or this machine, never the address.
 
 ### Changed
 
@@ -15,6 +15,12 @@
 ### Fixed
 
 - **A line break or invisible character pasted with the key service's URL or token:** no request was ever sent, and each lookup failed with E7028 as if the service were down. Such characters are now left out.
+- An answer with a key that cannot be read (E7041), or a redirect (E7040), is reported as a failure of the service, not as "no key". An unreadable answer is no longer asked for again for a minute.
+- The key service's URL may be written with `HTTPS://` in any case.
+- With several sources, one that failed is reported even when another knew the disc but had no key for it.
+- A wrong VUK in the keydb no longer hides the Media Key in the same row, and an HD DVD row's stored keys are matched to the right Title Keys on a disc with gaps in its key file.
+- `to_keydb_cfg` keeps every host certificate, the metadata of a row without unit keys, and a title with a `;` in it. An AACS 2.0 certificate no longer replaces another's when the keydb is read.
+- A keydb row with a damaged key value is counted in the warning about rejected lines.
 
 ## [1.8.13] — 2026-12-25
 
