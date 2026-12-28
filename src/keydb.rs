@@ -247,6 +247,9 @@ struct Inner {
     // Corruption summaries emitted (see emit_parse_stats). Same rationale as
     // `parses`: avoids pulling a `tracing` subscriber into dev-dependencies.
     warnings: AtomicUsize,
+    // Runs before the file is first touched: a test's stand-in for a share that does not answer.
+    #[cfg(test)]
+    before_file: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Inner {
@@ -258,6 +261,8 @@ impl Inner {
             parses: AtomicUsize::new(0),
             mtime_granularity: MTIME_GRANULARITY,
             warnings: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_file: Mutex::new(None),
         }
     }
 
@@ -341,6 +346,10 @@ impl KeydbSource {
     // examined: the index path handles those.
     fn stream_db(&self, halt: Option<&Halt>) -> std::io::Result<Option<Arc<KeyDb>>> {
         let inner = &*self.inner;
+        #[cfg(test)]
+        if let Some(wait) = inner.before_file.lock().unwrap().clone() {
+            wait();
+        }
         // Stat before open: opening a drained FIFO again would block for a writer.
         let Ok(meta) = std::fs::metadata(&inner.path) else {
             return Ok(None);

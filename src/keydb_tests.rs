@@ -2440,3 +2440,44 @@ fn an_unusable_keydb_gives_no_host_cert_and_no_error() {
     let certs = KeySource::host_certs_with_halt(&KeydbSource::new(&path), None, Some(&halt));
     assert!(certs.expect("not a Stop").is_empty());
 }
+
+// A keydb on a network share that does not answer: a Stop ends the lookup and the host
+// certificate read at once, not when the share comes back.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_the_wait_for_a_file_on_a_dead_share() {
+    let src = KeydbSource::new(settled_keydb("dead-share", 0x01));
+    let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let share = back.clone();
+    *src.inner.before_file.lock().unwrap() = Some(Arc::new(move || {
+        let t = std::time::Instant::now();
+        while !share.load(Ordering::SeqCst) && t.elapsed().as_secs() < 6 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }));
+    let stopped = |ask: &dyn Fn(&libfreemkv::Halt) -> Option<Error>| {
+        let halt = libfreemkv::Halt::new();
+        let stop = halt.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            stop.cancel();
+        });
+        let t = std::time::Instant::now();
+        let e = ask(&halt);
+        assert!(matches!(e, Some(Error::Halted)), "{e:?}");
+        assert!(t.elapsed().as_secs() < 3, "{:?}", t.elapsed());
+    };
+    stopped(&|halt| {
+        src.get_unit_keys(&HaltCtx(ctx(HASH, Vec::new(), None), halt.clone()))
+            .err()
+    });
+    stopped(&|halt| src.host_certs_with_halt(None, Some(halt)).err());
+
+    // The share is back: the next lookup, under a live Stop token, answers.
+    back.store(true, Ordering::SeqCst);
+    let live = HaltCtx(ctx(HASH, Vec::new(), None), libfreemkv::Halt::new());
+    assert_eq!(
+        src.get_unit_keys(&live).expect("the keydb is readable"),
+        [UnitKey::new(0, [0x01; 16])]
+    );
+}
