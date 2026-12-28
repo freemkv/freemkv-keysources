@@ -64,9 +64,8 @@ fn cert_fields(c: &crate::keydb_format::KeydbHostCert) -> CertFields {
     )
 }
 
-fn dk_fields(keys: &GlobalKeys) -> Vec<([u8; 16], u16, u32, u8)> {
-    keys.device_keys
-        .iter()
+fn dk_fields(keys: &[libfreemkv::aacs::types::DeviceKey]) -> Vec<([u8; 16], u16, u32, u8)> {
+    keys.iter()
         .map(|d| (d.key, d.node, d.uv, d.u_mask_shift))
         .collect()
 }
@@ -102,12 +101,11 @@ fn assert_parity(tag: &str, text: &str, extra_queries: &[&str]) {
         index.keys.processing_keys, db.processing_keys,
         "{tag}: processing keys"
     );
-    let db_keys = GlobalKeys {
-        device_keys: db.device_keys.clone(),
-        processing_keys: Vec::new(),
-        host_certs: Vec::new(),
-    };
-    assert_eq!(dk_fields(&index.keys), dk_fields(&db_keys), "{tag}: DKs");
+    assert_eq!(
+        dk_fields(&index.keys.device_keys),
+        dk_fields(&db.device_keys),
+        "{tag}: DKs"
+    );
     assert_eq!(
         index
             .keys
