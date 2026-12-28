@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.8.15] — UNRELEASED
+
+### Added
+
+- After a 404 to a key request, the connection test is sent once per source, and the log says whether the service accepted the token. The answer stays "no key".
+
+### Fixed
+
+- A Stop ends the wait for host certificates from a keydb on a pipe.
+
 ## [1.8.14] — 2026-12-28
 
 ### Added
