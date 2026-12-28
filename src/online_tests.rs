@@ -2278,6 +2278,24 @@ fn the_logged_cause_holds_no_host_or_text() {
     assert_eq!(failure_label(&uri), "BadUri(");
 }
 
+// A request the HTTP client refused to build says which part was at fault: a line break in
+// the token looked the same in the log as a service that was down.
+#[test]
+fn the_logged_cause_names_the_part_that_could_not_be_sent() {
+    let agent = hardened_agent(Vec::new());
+    let token = agent
+        .post("https://key.example/")
+        .header("Authorization", "Bearer s3cr3t\n")
+        .send_empty()
+        .unwrap_err();
+    assert_eq!(failure_label(&token), "Http(invalid token header)");
+    let url = agent
+        .post("https://key.example/a b")
+        .send_empty()
+        .unwrap_err();
+    assert_eq!(failure_label(&url), "Http(invalid URL)");
+}
+
 #[test]
 fn a_failure_names_how_far_the_request_got() {
     let at = |connected, sent, answered| Wire {

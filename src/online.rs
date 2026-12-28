@@ -826,6 +826,7 @@ impl OnlineSource {
     pub fn test_connection(&self) -> Result<KeyserverAnswer, Error> {
         tracing::info!(
             target: "freemkv::keysource",
+            url_chars = self.base_url.chars().count(),
             has_token = !self.secret.is_empty(),
             token_chars = self.secret.len(),
             "testing the key-service connection"
@@ -923,6 +924,7 @@ impl OnlineSource {
             key_file_bytes = ctx.unit_key_ro().len(),
             mkb_bytes = mkb.len(),
             samples = n,
+            url_chars = self.base_url.chars().count(),
             has_vid = ctx.vid().is_some(),
             has_token = !self.secret.is_empty(),
             token_chars = self.secret.len(),
@@ -1248,6 +1250,17 @@ fn failure_label(e: &ureq::Error) -> String {
             .trim_end()
             .to_string()
         }
+        // Which part of the request the HTTP client refused to send: its own text is not used.
+        ureq::Error::Http(http) => {
+            let part = if http.is::<ureq::http::header::InvalidHeaderValue>() {
+                "token header"
+            } else if http.is::<ureq::http::uri::InvalidUri>() {
+                "URL"
+            } else {
+                "request"
+            };
+            format!("Http(invalid {part})")
+        }
         other => names(format!("{other:?}")),
     }
 }
@@ -1257,15 +1270,21 @@ fn failure_label(e: &ureq::Error) -> String {
 fn send_failure(e: &ureq::Error, elapsed_ms: u64) -> Error {
     let wire = on_wire(|_| ());
     let err = classify_send_error(e, wire);
-    if !matches!(err, Error::KeyServiceUrlInvalid) {
+    let never_sent = matches!(err, Error::KeyServiceUrlInvalid);
+    if !never_sent {
         record_decode_reachability(DecodeReachability::Transport);
     }
+    let stage = if never_sent {
+        "building the request (nothing was sent)"
+    } else {
+        wire.stage()
+    };
     tracing::warn!(
         target: "freemkv::keysource",
         phase = "keyserver_post",
         error_code = err.code(),
         cause = %failure_label(e),
-        stage = wire.stage(),
+        stage,
         sent_bytes = wire.sent,
         body_bytes = wire.body_bytes,
         elapsed_ms,

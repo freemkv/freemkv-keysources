@@ -5,7 +5,7 @@
 ### Added
 
 - `OnlineSource::test_connection` sends the key service a small request with the token and no disc data, and says whether the token was accepted. `clean_pasted` removes line breaks and invisible characters from pasted text.
-- The log says how far a key-service request got: host found, connected, bytes sent, sent in full, answered; and for a failure its code, its cause and the stage it stopped at. It never names the service or the token.
+- The log says how far a key-service request got: host found, connected, bytes sent, sent in full, answered; and for a failure its code, its cause and the stage it stopped at, or that nothing was sent and whether the URL or the token was at fault. It gives the length of the URL and the token, never the text.
 
 ### Changed
 
