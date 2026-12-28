@@ -2500,3 +2500,16 @@ fn a_key_reply_comes_back_through_get_unit_keys() {
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].key[15], 0x0f);
 }
+
+// A lookup thread that never starts drops its closure, which must free the host's slot.
+#[test]
+fn a_lookup_that_never_runs_frees_its_slot() {
+    let host = "dns-slot.test".to_string();
+    DNS_INFLIGHT.lock().unwrap().insert(host.clone(), 1);
+    let slot = DnsSlot(host.clone());
+    let never_run = move || {
+        let _slot = slot;
+    };
+    drop(never_run);
+    assert!(!DNS_INFLIGHT.lock().unwrap().contains_key(&host));
+}

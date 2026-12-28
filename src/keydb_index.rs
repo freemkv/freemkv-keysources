@@ -17,8 +17,8 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::keydb_format::{
-    DiscEntry, GlobalKeys, KeyDb, MAX_KEYDB_BYTES, ParseStats, disc_row_hash, dispatch_line,
-    not_utf8_error, over_cap_error,
+    DiscEntry, GlobalKeys, KeyDb, MAX_KEYDB_BYTES, ParseStats, disc_row_damaged, disc_row_hash,
+    dispatch_line, not_utf8_error, over_cap_error,
 };
 
 // Line offsets are stored as `u32`: every offset is below the load cap.
@@ -121,6 +121,7 @@ impl KeydbIndex {
                 stats.disc_rejected += 1;
                 continue;
             };
+            stats.disc_damaged += usize::from(disc_row_damaged(line));
             // `start` is below the cap (asserted above), so it fits in a u32.
             let at = start as u32;
             // `disc_row_hash` guarantees `0x`/`0X` + ASCII hex digits.

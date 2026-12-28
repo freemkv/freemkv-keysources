@@ -3,8 +3,8 @@
 //! libfreemkv owns the AACS crypto; this crate provides [`KeySource`] impls that look a disc up
 //! and drive the boil-down primitives to terminal Unit Keys: [`KeydbSource`] (local
 //! `keydb.cfg`) and [`OnlineSource`] (remote key service). Applications choose and order
-//! sources, then resolve and hand the key to `Disc::decrypt_with`; compose several with
-//! [`MultiSource`].
+//! sources and hand them to libfreemkv's `keys::KeyRing`, which acquires the keys; compose
+//! several with [`MultiSource`].
 
 mod keydb;
 /// The `keydb.cfg` parser (`KeyDb`, `DiscEntry`, …). Public: parsing the keydb
@@ -98,9 +98,9 @@ impl KeySource for MultiSource {
         first_non_empty(&self.sources, |s, c| s.get_unit_keys(c), ctx)
     }
 
-    // De-conflated counterpart: first inner source with keys wins; else the
-    // richest miss survives composition (a MATCHED inner source beats a plain
-    // miss). Same Err/Ok failure contract as `get_unit_keys`.
+    // De-conflated counterpart: first inner source with keys wins. Same Err/Ok
+    // failure contract as `get_unit_keys`; when all answered, a MATCHED inner
+    // source's miss beats a plain one.
     fn resolve_unit_keys(
         &self,
         ctx: &dyn ResolveCtx,
@@ -122,12 +122,9 @@ impl KeySource for MultiSource {
                 }
             }
         }
-        if let Some(r) = matched {
-            return Ok(r);
-        }
         match first_failure {
             Some(e) => Err(e),
-            None => Ok(libfreemkv::keysource::UnitKeyResolution::default()),
+            None => Ok(matched.unwrap_or_default()),
         }
     }
 

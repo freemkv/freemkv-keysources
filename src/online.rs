@@ -139,6 +139,18 @@ pub fn clean_pasted(text: &str) -> String {
     kept.trim().to_string()
 }
 
+// `text` as pasted, with an `https` scheme in any case (RFC 3986 §3.1) written lower case.
+fn normalise_url(text: &str) -> String {
+    let mut url = clean_pasted(text);
+    if url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        url.replace_range(..8, "https://");
+    }
+    url
+}
+
 // Whether `token` can go into the `Authorization` header: visible ASCII only (RFC 6750 §2.1
 // allows less). An empty one is sent as no header at all.
 fn token_is_sendable(token: &str) -> bool {
@@ -156,6 +168,24 @@ fn dns_lookups() -> usize {
     DNS_LOOKUPS.with(std::cell::Cell::get)
 }
 
+const MAX_DNS_THREADS_PER_HOST: usize = 4;
+static DNS_INFLIGHT: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+/// One counted DNS lookup thread for a host, released on drop.
+struct DnsSlot(String);
+
+impl Drop for DnsSlot {
+    fn drop(&mut self) {
+        let mut inflight = DNS_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = inflight.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                inflight.remove(&self.0);
+            }
+        }
+    }
+}
+
 // Resolve `url`'s host, validating every address against the SSRF guard;
 // returns pinned socket addrs or a rejection reason + message. SECURITY: the
 // message names the address — log only at config time, never in `query`.
@@ -169,10 +199,7 @@ fn resolve_and_guard(url: &str) -> Result<Vec<SocketAddr>, (GuardFail, String)> 
         const DNS_TIMEOUT: Duration = Duration::from_secs(10);
         // Resolver threads can hang for the OS timeout and are never joined, leaking
         // a thread+stack per attempt — so cap outstanding ones PER HOST (a global cap
-        // lets one dead keyserver starve a healthy different one). Const-init map.
-        const MAX_DNS_THREADS_PER_HOST: usize = 4;
-        static DNS_INFLIGHT: Mutex<std::collections::BTreeMap<String, usize>> =
-            Mutex::new(std::collections::BTreeMap::new());
+        // lets one dead keyserver starve a healthy different one).
         {
             let mut inflight = DNS_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
             let n = inflight.entry(host.clone()).or_insert(0);
@@ -185,25 +212,28 @@ fn resolve_and_guard(url: &str) -> Result<Vec<SocketAddr>, (GuardFail, String)> 
             *n += 1;
         }
         let host = host.clone();
+        let slot = DnsSlot(host.clone());
         let (tx, rx) = mpsc::channel();
         #[cfg(test)]
         DNS_LOOKUPS.with(|c| c.set(c.get() + 1));
-        std::thread::spawn(move || {
-            let res = (host.as_str(), port)
-                .to_socket_addrs()
-                .map(|it| it.collect::<Vec<SocketAddr>>());
-            // Receiver may be gone after the timeout — ignore the send error.
-            let _ = tx.send(res);
-            // Release this host's slot only when the (possibly long-hung) lookup
-            // actually returns, so the cap reflects lookups truly in flight.
-            let mut inflight = DNS_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(n) = inflight.get_mut(&host) {
-                *n -= 1;
-                if *n == 0 {
-                    inflight.remove(&host);
-                }
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("keysource-dns".into())
+            .spawn(move || {
+                // Held until the (possibly long-hung) lookup returns, so the cap counts
+                // lookups truly in flight; a thread that never starts drops it at once.
+                let _slot = slot;
+                let res = (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|it| it.collect::<Vec<SocketAddr>>());
+                // Receiver may be gone after the timeout — ignore the send error.
+                let _ = tx.send(res);
+            });
+        if spawned.is_err() {
+            return Err((
+                GuardFail::Unreachable,
+                "could not start the DNS lookup".into(),
+            ));
+        }
         match rx.recv_timeout(DNS_TIMEOUT) {
             Ok(Ok(addrs)) => addrs,
             Ok(Err(e)) => {
@@ -291,7 +321,7 @@ impl From<(GuardFail, String)> for KeyserverUrlRejection {
 /// lookup (and its guard) runs at the first query, on the source's worker. That query is
 /// Stop-aware (`ctx.halt()`, ST-K1b, J10); this static check itself opens no socket.
 pub fn check_keyserver_url_static(url: &str) -> Result<(), KeyserverUrlRejection> {
-    let (host, _) = split_authority(&clean_pasted(url)).map_err(KeyserverUrlRejection::from)?;
+    let (host, _) = split_authority(&normalise_url(url)).map_err(KeyserverUrlRejection::from)?;
     let literal = host.trim_start_matches('[').trim_end_matches(']');
     match literal.parse::<IpAddr>() {
         Ok(ip) if is_blocked_ip(ip) => Err(KeyserverUrlRejection::from((
@@ -305,7 +335,7 @@ pub fn check_keyserver_url_static(url: &str) -> Result<(), KeyserverUrlRejection
 /// [`validate_keyserver_url`] with a typed verdict: [`KeyserverUrlFault::Temporary`] only when
 /// the host lookup failed, so a caller can keep the source and retry at request time.
 pub fn check_keyserver_url(url: &str) -> Result<(), KeyserverUrlRejection> {
-    resolve_and_guard(&clean_pasted(url))
+    resolve_and_guard(&normalise_url(url))
         .map(|_| ())
         .map_err(Into::into)
 }
@@ -772,7 +802,8 @@ fn pinned_agent(
 }
 
 impl OnlineSource {
-    /// `base_url` and `secret` are taken as [`clean_pasted`] leaves them.
+    /// `base_url` and `secret` are taken as [`clean_pasted`] leaves them; an `https` scheme
+    /// may be written in any case.
     pub fn new(base_url: impl Into<String>, secret: impl Into<String>) -> Self {
         let (pasted_url, pasted_secret) = (base_url.into(), secret.into());
         let (base_url, secret) = (clean_pasted(&pasted_url), clean_pasted(&pasted_secret));
@@ -786,7 +817,7 @@ impl OnlineSource {
             );
         }
         Self {
-            base_url,
+            base_url: normalise_url(&base_url),
             secret,
             agent: Arc::new(Mutex::new(None)),
             last_failure_transport: AtomicBool::new(false),
@@ -1118,12 +1149,13 @@ pub enum KeyserverAnswer {
 fn interpret_check(sent: Sent, elapsed_ms: u64) -> Result<KeyserverAnswer, Error> {
     let status = match sent {
         Ok(r) => r.status().as_u16(),
-        Err(ureq::Error::StatusCode(code @ (401 | 403 | 429 | 500..=599))) => {
-            return Err(http_failure(code, elapsed_ms));
-        }
         Err(ureq::Error::StatusCode(code)) => code,
         Err(e) => return Err(send_failure(&e, elapsed_ms)),
     };
+    // A redirect is not followed: whatever is behind it saw neither request nor token.
+    if matches!(status, 300..=399 | 401 | 403 | 429 | 500..=599) {
+        return Err(http_failure(status, elapsed_ms));
+    }
     let answer = match status {
         204 => KeyserverAnswer::TokenAccepted,
         code => KeyserverAnswer::TokenNotConfirmed(code),
@@ -1173,8 +1205,8 @@ fn record_decode_reachability(outcome: DecodeReachability) {
 }
 
 /// Take — read and clear — the reachability outcome of the most recent online
-/// `/decode` POST made ON THIS THREAD, or `None` if no decode reached the
-/// network since the last take (the online source was not attempted, or a
+/// `/decode` POST made ON THIS THREAD, or `None` if none reached the network (or its
+/// answer's head was unreadable) since the last take (the online source was not attempted, or a
 /// short-circuit path that never POSTed). Lets a caller classify a no-key result
 /// from the REAL decode's HTTP outcome instead of a second, redundant probe.
 pub fn take_last_decode_reachability() -> Option<DecodeReachability> {
@@ -1272,13 +1304,14 @@ fn failure_label(e: &ureq::Error) -> String {
     }
 }
 
-// Logs a request that got no HTTP status, records it as unreachable unless it was never
-// sent, and returns its error.
+// Logs a request that got no usable HTTP status, records it as unreachable unless it was
+// never sent or was answered unreadably, and returns its error.
 fn send_failure(e: &ureq::Error, elapsed_ms: u64) -> Error {
     let wire = on_wire(|_| ());
     let err = classify_send_error(e, wire);
     let never_sent = matches!(err, Error::KeyServiceUrlInvalid);
-    if !never_sent {
+    // An unreadable answer is still an answer, so it is not retried as if none came.
+    if !never_sent && !matches!(err, Error::KeyServiceBadReply) {
         record_decode_reachability(DecodeReachability::Transport);
     }
     let stage = if never_sent {
@@ -1300,6 +1333,17 @@ fn send_failure(e: &ureq::Error, elapsed_ms: u64) -> Error {
     err
 }
 
+// Logs and returns the error for a `UK` or `VUK` the client cannot read.
+fn unreadable_key() -> Error {
+    tracing::warn!(
+        target: "freemkv::keysource",
+        phase = "keyserver_post",
+        error_code = Error::KeyServiceBadReply.code(),
+        "key-service reply holds a key that cannot be read; no ANSWER from online"
+    );
+    Error::KeyServiceBadReply
+}
+
 // Turn the raw key-service POST outcome into this source's answer. Split
 // out of `query` so the reply -> verdict mapping is testable WITHOUT a
 // network. SECURITY: logs status/byte-count/labels only — never `body`.
@@ -1313,9 +1357,14 @@ fn interpret_reply(
             // The service answered — record its status for the reachability slot
             // (a 200/404/422 is "up"; a 5xx is "down"), read by the caller so a
             // no-key needs no second probe.
-            record_decode_reachability(DecodeReachability::Status(r.status().as_u16()));
+            let status = r.status().as_u16();
+            record_decode_reachability(DecodeReachability::Status(status));
             // §2.7, T29: "bumps it ... at answer" — this IS the answer.
             bump_active_progress();
+            // Redirects are not followed, so the service never looked the disc up.
+            if (300..400).contains(&status) {
+                return Err(http_failure(status, elapsed_ms));
+            }
             r
         }
         Err(ureq::Error::StatusCode(code)) => {
@@ -1398,11 +1447,15 @@ fn interpret_reply(
     // `UK` is an ARRAY of hex keys — one for the base Unit Key, or an
     // ordered forensic-index set. Array position tags each key (i -> index
     // i+1). A bare string is still accepted for backward compatibility.
-    if let Some(uk) = json.get("UK") {
+    // `malformed`: `UK` or `VUK` is there but unreadable, so a lack of keys is the service's
+    // fault, not a miss. `null` counts as not there.
+    let mut malformed = false;
+    if let Some(uk) = json.get("UK").filter(|v| !v.is_null()) {
         let mut out = Vec::new();
         if let Some(s) = uk.as_str() {
-            if let Some(k) = parse_uk(s) {
-                out.push(UnitKey::new(0, k));
+            match parse_uk(s) {
+                Some(k) => out.push(UnitKey::new(0, k)),
+                None => malformed = true,
             }
         } else if let Some(arr) = uk.as_array() {
             // A forensic set is only usable COMPLETE (the mux trusts any
@@ -1427,6 +1480,8 @@ fn interpret_reply(
                 );
                 return Err(Error::KeyServiceBadReply);
             }
+        } else {
+            malformed = true;
         }
         if !out.is_empty() {
             tracing::info!(
@@ -1440,7 +1495,10 @@ fn interpret_reply(
     }
     // A VUK is derived to the terminal keys locally, via the disc's
     // encrypted title keys from the context — the library owns the crypto.
-    if let Some(vuk) = json.get("VUK").and_then(|u| u.as_str()).and_then(parse_uk) {
+    if let Some(value) = json.get("VUK").filter(|v| !v.is_null()) {
+        let Some(vuk) = value.as_str().and_then(parse_uk) else {
+            return Err(unreadable_key());
+        };
         match ctx.enc_title_keys() {
             Ok(enc) => return Ok(uks_from_vuk(&vuk, enc)),
             Err(_) => {
@@ -1455,6 +1513,9 @@ fn interpret_reply(
                 return Ok(Vec::new());
             }
         }
+    }
+    if malformed {
+        return Err(unreadable_key());
     }
     // A successful JSON reply with no key is also a definitive miss, like
     // 404/422 above. Keep it distinct from service failures such as a 502.

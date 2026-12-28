@@ -633,15 +633,30 @@ impl KeydbSource {
         // `unit_keys` list can be PARTIAL while the VUK boils every declared unit.
         let mut keys: Vec<UnitKey> = Vec::new();
 
+        // An HD DVD row numbers its keys by VTKF slot, while `UnitKey::idx` is the position
+        // among the filled slots. A row naming an empty slot is not numbered that way.
+        let slots: Vec<u32> = libfreemkv::aacs::inf::parse_vtkf(ctx.unit_key_ro())
+            .map(|f| f.encrypted_keys.iter().map(|k| k.0).collect())
+            .unwrap_or_default();
+        let position = |num: u32| slots.iter().position(|s| *s == num);
+        let by_slot = entry
+            .unit_keys
+            .iter()
+            .all(|(num, _)| *num == 0 || position(*num).is_some());
+
         // 1. Terminal Unit Keys stored in the entry — directly usable, no
-        //    derivation. Preserve the keydb's CPS numbering (idx = num - 1).
+        //    derivation. BD/UHD: the keydb's CPS numbering (idx = num - 1).
         for (num, key) in &entry.unit_keys {
             // A valid CPS unit number is >= 1; num 0 would collide with unit 1
             // at idx 0 (num - 1), so skip it rather than mis-map two units.
             if *num == 0 {
                 continue;
             }
-            keys.push(UnitKey::new(num - 1, *key));
+            let idx = match position(*num) {
+                Some(p) if by_slot => p as u32,
+                _ => num - 1,
+            };
+            keys.push(UnitKey::new(idx, *key));
         }
 
         // The disc's encrypted title keys (from Unit_Key_RO.inf). Empty when
@@ -668,7 +683,14 @@ impl KeydbSource {
         if !enc_title_keys.is_empty() {
             // VUK path, else MK path (stored/PK/DK) → VUK.
             let derived = if let Some(vuk) = entry.vuk {
-                uks_from_vuk(&vuk, enc_title_keys)
+                let mut derived = uks_from_vuk(&vuk, enc_title_keys);
+                // A stored VUK can be wrong and nothing here can tell, so the stored Media
+                // Key's follows it (two AES steps). The PK and DK pools' MKB walk does not.
+                let vid = ctx.vid().or_else(|| entry.vid.map(Vid));
+                if let (Some(mk), Some(vid)) = (entry.media_key, vid) {
+                    derived.extend(uks_from_vuk(&derive_vuk(&mk, &vid.0), enc_title_keys));
+                }
+                derived
             } else {
                 let vid = ctx.vid().or_else(|| entry.vid.map(Vid));
                 let mkb = match ctx.mkb() {

@@ -180,6 +180,8 @@ pub(crate) struct ParseStats {
     pub hc2_rejected: usize,
     /// `0x… = …` disc rows the field parser refused outright.
     pub disc_rejected: usize,
+    /// Disc rows that loaded with an `M`, `I`, `V` or `U` value that does not parse.
+    pub disc_damaged: usize,
     /// Disc rows that REPLACED an earlier row with the same hash (last wins).
     /// Not necessarily corruption, but never something to discover silently:
     /// a duplicated hash means one of the two rows' keys is now unreachable.
@@ -195,6 +197,7 @@ impl ParseStats {
             + self.hc_rejected
             + self.hc2_rejected
             + self.disc_rejected
+            + self.disc_damaged
     }
 
     // Emit the one summary line, if there is anything to say; returns whether
@@ -211,6 +214,7 @@ impl ParseStats {
             hc_rejected = self.hc_rejected,
             hc2_rejected = self.hc2_rejected,
             disc_rejected = self.disc_rejected,
+            disc_damaged = self.disc_damaged,
             disc_duplicate = self.disc_duplicate,
             "keydb.cfg lines were rejected while parsing; the file may be truncated or corrupt (keys past the damage will not resolve)"
         );
@@ -241,6 +245,9 @@ pub(crate) struct GlobalKeys {
     pub device_keys: Vec<DeviceKey>,
     pub processing_keys: Vec<[u8; 16]>,
     pub host_certs: Vec<KeydbHostCert>,
+    // An `HC` row was rejected after the last one that loaded: a following `HC2` row
+    // belongs to the rejected one.
+    hc_broken: bool,
 }
 
 /// One keydb line, as `str::lines` yields it (a leading BOM already stripped):
@@ -284,12 +291,16 @@ pub(crate) fn dispatch_line<'a>(
         return None;
     }
 
-    // Host Certificate (AACS 2.0). Normally augments the preceding HC
-    // (AACS 1.0) row, but an HC2 row may appear first (third-party line
-    // ordering); then it's carried on a fresh HostCert with an empty v1 cert.
+    // Host Certificate (AACS 2.0). Augments the preceding HC (AACS 1.0) row. With no HC
+    // row of its own (first in the file, after another HC2 row or a rejected HC row) it
+    // is carried on a HostCert with an empty v1 cert, never written over another's.
     if line.starts_with("| HC2") {
         if let Some((pk, cert, revoked_at_mkb)) = KeyDb::parse_host_cert_v2(line) {
-            if let Some(hc) = keys.host_certs.last_mut() {
+            let own_hc = keys
+                .host_certs
+                .last_mut()
+                .filter(|hc| hc.cert.private_key_v2.is_none() && !keys.hc_broken);
+            if let Some(hc) = own_hc {
                 hc.cert.private_key_v2 = Some(pk);
                 hc.cert.certificate_v2 = Some(cert);
                 // The revocation annotation can live on the HC2 line
@@ -319,8 +330,10 @@ pub(crate) fn dispatch_line<'a>(
     if line.starts_with("| HC") {
         if let Some(hc) = KeyDb::parse_host_cert(line) {
             keys.host_certs.push(hc);
+            keys.hc_broken = false;
         } else {
             stats.hc_rejected += 1;
+            keys.hc_broken = true;
         }
         return None;
     }
@@ -328,6 +341,65 @@ pub(crate) fn dispatch_line<'a>(
     // Gate on the `0x` PREFIX alone, not the ` = ` a disc row also needs: the caller COUNTS a
     // malformed `0x…` row as rejected, never silently dropping it.
     (line.starts_with("0x") || line.starts_with("0X")).then_some(line)
+}
+
+// One value of a disc row's `| TAG | value` fields.
+enum DiscField {
+    MediaKey([u8; 16]),
+    Vid([u8; 16]),
+    Vuk([u8; 16]),
+    UnitKey(u32, [u8; 16]),
+}
+
+// Hands `found` each value that parses in `rest` (a disc row after its ` = `) and returns
+// how many did not. Allocation-free: the keydb index runs it on every row.
+fn scan_disc_fields(rest: &str, mut found: impl FnMut(DiscField)) -> usize {
+    let mut damaged = 0;
+    // The first chunk is ALWAYS the title; skipping it stops a title matching a field
+    // tag ("M"/"I"/"V"/"U") from being eaten as one and shadowing the real field.
+    let mut parts = rest.split(" | ").skip(1);
+    while let Some(part) = parts.next() {
+        let tag = part.trim();
+        if !matches!(tag, "M" | "I" | "V" | "U") {
+            continue;
+        }
+        let Some(value) = parts.next() else {
+            break;
+        };
+        // A trailing `; comment` is glued onto the row's last value.
+        let value = value.split(';').next().unwrap_or("").trim();
+        if tag == "U" {
+            // Unit keys: "1-0xKEY 2-0xKEY".
+            for pair in value.split(' ').map(str::trim) {
+                if pair.is_empty() || pair == "|" {
+                    continue;
+                }
+                let parsed = pair
+                    .split_once('-')
+                    .and_then(|(n, k)| Some((n.parse::<u32>().ok()?, parse_hex16(k)?)));
+                match parsed {
+                    Some((n, k)) => found(DiscField::UnitKey(n, k)),
+                    None => damaged += 1,
+                }
+            }
+        } else if !value.is_empty() {
+            match parse_hex16(value) {
+                Some(k) => found(match tag {
+                    "M" => DiscField::MediaKey(k),
+                    "I" => DiscField::Vid(k),
+                    _ => DiscField::Vuk(k),
+                }),
+                None => damaged += 1,
+            }
+        }
+    }
+    damaged
+}
+
+/// Whether an accepted disc row holds a key value that does not parse.
+pub(crate) fn disc_row_damaged(line: &str) -> bool {
+    line.split_once(" = ")
+        .is_some_and(|(_, rest)| scan_disc_fields(rest, |_| {}) > 0)
 }
 
 /// The trimmed `0x…` hash field of a disc row, exactly when
@@ -424,6 +496,7 @@ impl KeyDb {
                 // The map key IS the entry's own `disc_hash` allocation
                 // (`Arc` clone, no second copy of the string).
                 Some(entry) => {
+                    stats.disc_damaged += usize::from(disc_row_damaged(line));
                     if disc_entries
                         .insert(entry.disc_hash.clone(), entry)
                         .is_some()
@@ -506,7 +579,7 @@ impl KeyDb {
             .or_else(|| self.disc_entries.get(hash.as_str()))
     }
 
-    /// Iterate every disc entry. Used by Path 3 (scan for matching VID).
+    /// Iterate every disc entry.
     pub fn iter_disc_entries(&self) -> impl Iterator<Item = &DiscEntry> {
         self.disc_entries.values()
     }
@@ -584,16 +657,29 @@ impl KeyDb {
         // Host certs (AACS 1.0): | HC | HOST_PRIV_KEY 0x.. | HOST_CERT 0x.. ; Revoked in MKBv<N>
         // AACS 2.0 credentials ride a sibling `| HC2 |` line; emit it too so a
         // round-trip through `to_keydb_cfg` never silently drops v2 host certs.
-        for hc in &self.host_certs {
-            out.push_str("| HC | HOST_PRIV_KEY 0x");
-            out.push_str(&hx(&hc.cert.private_key));
-            out.push_str(" | HOST_CERT 0x");
-            out.push_str(&hx(&hc.cert.certificate));
-            if let Some(n) = hc.revoked_at_mkb {
-                out.push_str(" ; Revoked in MKBv");
-                out.push_str(&n.to_string());
+        // A cert with only an AACS 2.0 half is an `| HC2 |` row alone (an `HC` row with no
+        // cert does not parse). Those go first: behind an `HC` row with no v2 half the
+        // parser would give the credential to that row.
+        let (hc2_only, with_v1): (Vec<_>, Vec<_>) = self.host_certs.iter().partition(|hc| {
+            hc.cert.certificate.is_empty()
+                && hc.cert.private_key_v2.is_some()
+                && hc.cert.certificate_v2.is_some()
+        });
+        let hc2_count = hc2_only.len();
+        for (i, hc) in hc2_only.into_iter().chain(with_v1).enumerate() {
+            let revoked = hc
+                .revoked_at_mkb
+                .map(|n| format!(" ; Revoked in MKBv{n}"))
+                .unwrap_or_default();
+            let has_hc_row = i >= hc2_count;
+            if has_hc_row {
+                out.push_str("| HC | HOST_PRIV_KEY 0x");
+                out.push_str(&hx(&hc.cert.private_key));
+                out.push_str(" | HOST_CERT 0x");
+                out.push_str(&hx(&hc.cert.certificate));
+                out.push_str(&revoked);
+                out.push('\n');
             }
-            out.push('\n');
             // AACS 2.0 (HC2): inverse of `parse_host_cert_v2`.
             if let (Some(pk2), Some(cert2)) = (
                 hc.cert.private_key_v2.as_ref(),
@@ -603,6 +689,9 @@ impl KeyDb {
                 out.push_str(&hx(pk2));
                 out.push_str(" | HOST_CERT 0x");
                 out.push_str(&hx(cert2));
+                if !has_hc_row {
+                    out.push_str(&revoked);
+                }
                 out.push('\n');
             }
         }
@@ -658,19 +747,18 @@ impl KeyDb {
                 for (n, k) in &d.unit_keys {
                     out.push_str(&format!(" {}-0x{}", n, hx(k)));
                 }
-                // Comment only after U (the one ;-split field) so it can't corrupt
-                // a preceding hex value on re-parse.
-                if d.mkb_version.is_some() || d.volume_size.is_some() || d.is_uhd {
-                    out.push_str(" ;");
-                    if let Some(v) = d.mkb_version {
-                        out.push_str(&format!(" MKBv{v}"));
-                    }
-                    if let Some(sz) = d.volume_size {
-                        out.push_str(&format!(" VolumeSize: {sz}"));
-                    }
-                    if d.is_uhd {
-                        out.push_str(" (UHD)");
-                    }
+            }
+            // After the last field, whichever it is: every value arm cuts at the `;`.
+            if d.mkb_version.is_some() || d.volume_size.is_some() || d.is_uhd {
+                out.push_str(" ;");
+                if let Some(v) = d.mkb_version {
+                    out.push_str(&format!(" MKBv{v}"));
+                }
+                if let Some(sz) = d.volume_size {
+                    out.push_str(&format!(" VolumeSize: {sz}"));
+                }
+                if d.is_uhd {
+                    out.push_str(" (UHD)");
                 }
             }
             out.push('\n');
@@ -816,78 +904,32 @@ impl KeyDb {
         // parse cannot fail); it guarantees an ASCII `0x`/`0X` + hex digits hash.
         let disc_hash: Arc<str> = Arc::from(disc_row_hash(line)?.to_ascii_lowercase());
 
-        // The trailing `;` comment (e.g. "; MKBv76/BEE/FindVUK 1.74 -
-        // VolumeSize: 81309007872 (UHD)") carries metadata the key fields
-        // don't; capture everything after the FIRST ';' on the line.
-        let comment = line.split_once(';').map(|(_, c)| c).unwrap_or("");
+        // Title kept VERBATIM (trimmed), a faithful copy for exact round-trip. The `;`
+        // comment follows the last key field; only a title-only row carries it in the
+        // title's own chunk, so a `;` in any other title belongs to the title.
+        let (title, comment) = match rest.split_once(" | ") {
+            Some((title, fields)) => (title, fields.split_once(';').map_or("", |(_, c)| c)),
+            None => rest.split_once(';').unwrap_or((rest, "")),
+        };
+        let title = title.trim().to_string();
+
+        // The comment (e.g. "; MKBv76/BEE/FindVUK 1.74 - VolumeSize: 81309007872 (UHD)")
+        // carries metadata the key fields don't.
         let mkb_version: Option<u32> = parse_digits_after(comment, "MKBv");
         let volume_size: Option<u64> = parse_digits_after(comment, "VolumeSize:");
         let is_uhd = comment.contains("(UHD)");
-
-        // Title kept VERBATIM (trimmed), a faithful copy for exact round-trip.
-        let before_fields = rest.split(" | ").next().unwrap_or("");
-        // A title-only entry (no key fields) carries its `;` comment on the same
-        // chunk — strip it so the comment doesn't leak into the title.
-        let title = before_fields
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
 
         // Parse fields by tag
         let mut media_key = None;
         let mut vid = None;
         let mut vuk = None;
         let mut unit_keys = Vec::new();
-
-        let parts: Vec<&str> = rest.split(" | ").collect();
-        // Field scan starts at index 1: `parts[0]` is ALWAYS the title chunk;
-        // excluding it stops a title matching a field-tag letter ("M"/"I"/"V"/
-        // "U"/"D") from being eaten as a tag and shadowing the real field.
-        let mut i = 1;
-        while i < parts.len() {
-            match parts[i].trim() {
-                // M/I/V strip a trailing `; comment` before hex-parsing (like the
-                // U arm below): when one of these is the row's LAST field, the
-                // comment gets glued on and parse_hex16 would otherwise fail.
-                "M" => {
-                    if i + 1 < parts.len() {
-                        media_key =
-                            parse_hex16(parts[i + 1].split(';').next().unwrap_or("").trim());
-                        i += 1;
-                    }
-                }
-                "I" => {
-                    if i + 1 < parts.len() {
-                        vid = parse_hex16(parts[i + 1].split(';').next().unwrap_or("").trim());
-                        i += 1;
-                    }
-                }
-                "V" => {
-                    if i + 1 < parts.len() {
-                        vuk = parse_hex16(parts[i + 1].split(';').next().unwrap_or("").trim());
-                        i += 1;
-                    }
-                }
-                "U" if i + 1 < parts.len() => {
-                    // Unit keys: "1-0xKEY" or "1-0xKEY ; comment"
-                    let uk_str = parts[i + 1].split(';').next().unwrap_or("").trim();
-                    for uk in uk_str.split(' ') {
-                        let uk = uk.trim();
-                        if let Some((num, key)) = uk.split_once('-')
-                            && let Ok(n) = num.parse::<u32>()
-                            && let Some(k) = parse_hex16(key)
-                        {
-                            unit_keys.push((n, k));
-                        }
-                    }
-                    i += 1;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
+        scan_disc_fields(rest, |field| match field {
+            DiscField::MediaKey(k) => media_key = Some(k),
+            DiscField::Vid(k) => vid = Some(k),
+            DiscField::Vuk(k) => vuk = Some(k),
+            DiscField::UnitKey(n, k) => unit_keys.push((n, k)),
+        });
 
         Some(DiscEntry {
             disc_hash,
