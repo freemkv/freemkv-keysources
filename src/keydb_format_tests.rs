@@ -1716,3 +1716,113 @@ fn disc_entry_value_is_not_rescanned_as_a_tag() {
     let e = KeyDb::parse_disc_entry(&line).unwrap();
     assert!(e.media_key.is_none());
 }
+
+// ── What an exported keydb keeps ───────────────────────────────────────
+
+fn only_entry(db: &KeyDb) -> &DiscEntry {
+    db.disc_entries.values().next().expect("one disc row")
+}
+
+#[test]
+fn metadata_survives_export_without_unit_keys() {
+    let v = "33".repeat(16);
+    for row in [
+        format!("0xaa = T | V | 0x{v} ; MKBv76 VolumeSize: 81309007872 (UHD)\n"),
+        "0xaa = T ; MKBv76 VolumeSize: 81309007872 (UHD)\n".to_string(),
+    ] {
+        let a = KeyDb::parse(&row);
+        let b = KeyDb::parse(&a.to_keydb_cfg());
+        let (a, b) = (only_entry(&a), only_entry(&b));
+        assert_eq!(b.mkb_version, Some(76), "{row}");
+        assert_eq!(b.volume_size, Some(81_309_007_872), "{row}");
+        assert!(b.is_uhd, "{row}");
+        assert_eq!((a.vuk, &a.title), (b.vuk, &b.title), "{row}");
+    }
+}
+
+#[test]
+fn a_title_holding_a_semicolon_is_kept_when_key_fields_follow() {
+    let v = "33".repeat(16);
+    let db = KeyDb::parse(&format!("0xaa = Steins;Gate | V | 0x{v} ; MKBv20\n"));
+    let e = only_entry(&db);
+    assert_eq!(e.title, "Steins;Gate");
+    assert_eq!(e.mkb_version, Some(20));
+    let again = KeyDb::parse(&db.to_keydb_cfg());
+    assert_eq!(only_entry(&again).title, "Steins;Gate");
+}
+
+fn hc_row(tag: &str, priv_byte: u8, note: &str) -> String {
+    let (priv_len, cert_len) = if tag == "HC2" { (32, 132) } else { (20, 92) };
+    format!(
+        "| {tag} | HOST_PRIV_KEY 0x{} | HOST_CERT 0x{}{note}\n",
+        format!("{priv_byte:02x}").repeat(priv_len),
+        "00".repeat(cert_len),
+    )
+}
+
+// (v1 key byte or 0, v2 key byte or 0, revocation) of every cert, sorted.
+fn certs(db: &KeyDb) -> Vec<(u8, u8, Option<u32>)> {
+    let mut all: Vec<_> = db
+        .host_certs
+        .iter()
+        .map(|h| {
+            let v2 = h.cert.private_key_v2.map_or(0, |k| k[0]);
+            (h.cert.private_key[0], v2, h.revoked_at_mkb)
+        })
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+#[test]
+fn an_hc2_only_cert_survives_export_with_its_revocation() {
+    let text = hc_row("HC2", 9, " ; Revoked in MKBv82");
+    let db = KeyDb::parse(&text);
+    let (again, stats) = KeyDb::parse_counted(&db.to_keydb_cfg());
+    assert_eq!(certs(&again), [(0, 9, Some(82))]);
+    assert_eq!(stats.rejected(), 0, "the export holds no broken row");
+}
+
+#[test]
+fn a_second_hc2_row_does_not_overwrite_the_first() {
+    let text = [
+        hc_row("HC", 1, ""),
+        hc_row("HC", 2, ""),
+        hc_row("HC2", 8, ""),
+        hc_row("HC2", 9, ""),
+    ]
+    .concat();
+    let db = KeyDb::parse(&text);
+    assert_eq!(certs(&db), [(0, 9, None), (1, 0, None), (2, 8, None)]);
+    assert_eq!(certs(&KeyDb::parse(&db.to_keydb_cfg())), certs(&db));
+}
+
+#[test]
+fn an_hc2_row_after_a_rejected_hc_row_leaves_the_earlier_cert_alone() {
+    let text = [
+        hc_row("HC", 1, ""),
+        "| HC | HOST_PRIV_KEY 0x00 | HOST_CERT 0x00\n".to_string(),
+        hc_row("HC2", 9, ""),
+    ]
+    .concat();
+    let db = KeyDb::parse(&text);
+    assert_eq!(certs(&db), [(0, 9, None), (1, 0, None)]);
+    assert_eq!(certs(&KeyDb::parse(&db.to_keydb_cfg())), certs(&db));
+}
+
+#[test]
+fn a_malformed_key_value_in_a_disc_row_is_counted() {
+    let good = "11".repeat(16);
+    for row in [
+        "0xaa = T | V | 0x123\n".to_string(),
+        "0xaa = T | M | zz\n".to_string(),
+        "0xaa = T | I | 0x00\n".to_string(),
+        format!("0xaa = T | U | 1-0x{good} 2-0x12\n"),
+    ] {
+        let (db, stats) = KeyDb::parse_counted(&row);
+        assert_eq!(db.disc_entries.len(), 1, "the row still loads: {row}");
+        assert!(stats.log(), "{row}");
+    }
+    let (_, stats) = KeyDb::parse_counted(&format!("0xaa = T | V | 0x{good} ; note\n"));
+    assert!(!stats.log());
+}

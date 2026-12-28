@@ -366,3 +366,15 @@ fn the_size_cap_matches_the_loader_at_both_edges() {
     assert_eq!(index.entries(), 1);
     std::fs::remove_file(&at).ok();
 }
+
+#[test]
+fn damaged_key_values_count_the_same_as_the_parser() {
+    let k = hx(0x09, 16);
+    let text = format!(
+        "{a} = T | V | 0x12\n{b} = T | U | 1-0x{k} 2-0x12 ; MKBv1\n{c} = T | V | 0x{k}\n",
+        a = h40(0x51),
+        b = h40(0x52),
+        c = h40(0x53),
+    );
+    assert_parity("damaged-values", &text, &[]);
+}

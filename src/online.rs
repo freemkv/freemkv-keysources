@@ -145,9 +145,16 @@ fn token_is_sendable(token: &str) -> bool {
     token.bytes().all(|b| b.is_ascii_graphic())
 }
 
-// Host lookups started, for the tests that prove a check made none.
+// Host lookups this thread started, for the tests that prove a check made none.
 #[cfg(test)]
-static DNS_LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static DNS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn dns_lookups() -> usize {
+    DNS_LOOKUPS.with(std::cell::Cell::get)
+}
 
 // Resolve `url`'s host, validating every address against the SSRF guard;
 // returns pinned socket addrs or a rejection reason + message. SECURITY: the
@@ -180,7 +187,7 @@ fn resolve_and_guard(url: &str) -> Result<Vec<SocketAddr>, (GuardFail, String)> 
         let host = host.clone();
         let (tx, rx) = mpsc::channel();
         #[cfg(test)]
-        DNS_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        DNS_LOOKUPS.with(|c| c.set(c.get() + 1));
         std::thread::spawn(move || {
             let res = (host.as_str(), port)
                 .to_socket_addrs()

@@ -257,16 +257,23 @@ fn multi_resolve_first_matched_miss_survives() {
 }
 
 #[test]
-fn multi_resolve_failure_beats_plain_miss_but_not_a_match() {
+fn multi_resolve_failure_beats_a_miss_matched_or_not() {
     assert!(
         multi_of(&[Script::Fail, Script::Miss])
             .resolve_unit_keys(&NoCtx)
             .is_err()
     );
-    let r = multi_of(&[Script::Fail, Script::Matched(3)])
-        .resolve_unit_keys(&NoCtx)
-        .unwrap();
-    assert_eq!(r.store_entries, Some(3));
+    // The same contract as `get_unit_keys`: the composition does not know there is no key.
+    assert!(
+        multi_of(&[Script::Fail, Script::Matched(3)])
+            .resolve_unit_keys(&NoCtx)
+            .is_err()
+    );
+    assert!(
+        multi_of(&[Script::Matched(3), Script::Fail])
+            .resolve_unit_keys(&NoCtx)
+            .is_err()
+    );
     let r = multi_of(&[Script::Miss, Script::Miss])
         .resolve_unit_keys(&NoCtx)
         .unwrap();

@@ -236,13 +236,12 @@ fn the_static_check_rejects_config_faults_without_a_lookup() {
         Ok(())
     );
     assert_eq!(check_keyserver_url_static("https://8.8.8.8/keys"), Ok(()));
-    let dns_before = DNS_LOOKUPS.load(Ordering::SeqCst);
+    let dns_before = dns_lookups();
     let _ = check_keyserver_url_static("https://keys.example.com/keys");
-    assert_eq!(
-        DNS_LOOKUPS.load(Ordering::SeqCst),
-        dns_before,
-        "no DNS lookup"
-    );
+    assert_eq!(dns_lookups(), dns_before, "no DNS lookup");
+    // The counter is this thread's own, and it does count a lookup.
+    let _ = resolve_and_guard("https://8.8.8.8/keys");
+    assert_eq!(dns_lookups(), dns_before + 1);
 }
 
 // The typed verdict autorip needs instead of matching message text: a standing fault
@@ -618,13 +617,40 @@ fn uk_as_a_bare_string_is_still_accepted() {
     );
 }
 
-// A malformed `"UK"` STRING falls through to the genuine-miss path,
-// distinct from the array form's "reject the whole reply" behaviour.
+// A UK or VUK that is there but unreadable is the service's fault (E7041), not a miss.
 #[test]
-fn uk_as_an_unparseable_string_falls_through_to_a_miss() {
-    let keys = interpret_reply(Ok(reply(200, r#"{"UK":"not hex"}"#)), &BareCtx, 1)
-        .expect("an unparseable scalar UK is a miss, not a transport failure");
-    assert!(keys.is_empty());
+fn a_present_but_unreadable_key_is_a_bad_reply() {
+    for body in [
+        r#"{"UK":"not hex"}"#,
+        r#"{"UK":7}"#,
+        r#"{"UK":{"a":1}}"#,
+        r#"{"VUK":"0x1234"}"#,
+        r#"{"VUK":"000102030405060708090a0b0c0d0e0"}"#,
+        r#"{"VUK":["000102030405060708090a0b0c0d0e0f"]}"#,
+        r#"{"UK":[],"VUK":5}"#,
+    ] {
+        let got = interpret_reply(Ok(reply(200, body)), &BareCtx, 1).map_err(|e| e.code());
+        assert_eq!(
+            got,
+            Err(libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
+            "{body}"
+        );
+    }
+}
+
+// Neither field, or an empty one, stays a miss.
+#[test]
+fn a_reply_that_offers_no_key_stays_a_miss() {
+    for body in [
+        "{}",
+        "[]",
+        r#"{"UK":null,"VUK":null}"#,
+        r#"{"UK":[]}"#,
+        r#"{"title":"x"}"#,
+    ] {
+        let keys = interpret_reply(Ok(reply(200, body)), &BareCtx, 1).expect(body);
+        assert!(keys.is_empty(), "{body}");
+    }
 }
 
 /// A `"VUK"` reply is derived LOCALLY into terminal unit keys via the
@@ -1150,6 +1176,8 @@ enum Stub {
     TrickleBody { n: usize, gap: Duration },
     /// Read the body `chunk` bytes per `gap`, then answer 200 with `{}`.
     SlowReader { chunk: usize, gap: Duration },
+    /// Read the whole request, then answer 200 with this body.
+    Body(&'static str),
 }
 
 fn read_head(sock: &mut std::net::TcpStream) -> usize {
@@ -1225,6 +1253,10 @@ fn stub_server(kind: Stub) -> SocketAddr {
             Stub::SlowReader { chunk, gap } => {
                 read_body(&mut sock, len, chunk, gap);
                 let _ = sock.write_all(format!("{}{{}}", ok(200, 2)).as_bytes());
+            }
+            Stub::Body(body) => {
+                read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
+                let _ = sock.write_all(format!("{}{body}", ok(200, body.len())).as_bytes());
             }
         }
         let _ = sock.flush();
@@ -1890,20 +1922,19 @@ fn progress_bumps_during_a_slow_body() {
         let src = src.clone();
         std::thread::spawn(move || src.get_unit_keys(&ctx))
     };
-    let seen_mid_flight = eventually(gap * n as u32 + T_IDLE, || progress.get() > 0);
+    // The head has arrived by now, so what was counted includes the upload and the answer:
+    // any further bump comes from reading the body.
+    std::thread::sleep(gap + gap / 2);
+    let mid_flight = progress.get();
     let out = handle.join().expect("query thread");
-    assert!(
-        seen_mid_flight,
-        "progress must bump before the trickle finishes"
-    );
+    assert!(mid_flight > 0, "progress must bump before the trickle ends");
     assert_eq!(
         out.expect("a trickled {} body is a genuine miss"),
         Vec::new()
     );
     assert!(
-        progress.get() > 1,
-        "a multi-byte trickle must bump more than once, got {}",
-        progress.get()
+        progress.get() > mid_flight,
+        "reading the body must bump progress, stayed at {mid_flight}"
     );
 }
 
@@ -1926,6 +1957,11 @@ fn busy_is_held_during_the_call() {
         let src = src.clone();
         std::thread::spawn(move || src.get_unit_keys(&ctx))
     };
+    // The upload's own bumps are consumed by the first poll; after it only `busy()` can
+    // hold the timer off.
+    assert!(eventually(T_IDLE, || progress.get() > 0));
+    std::thread::sleep(T_IDLE / 10);
+    let _ = timer.poll(&progress);
     std::thread::sleep(T_IDLE / 2);
     let stall = timer.poll(&progress);
     let _ = handle.join();
@@ -2354,4 +2390,113 @@ fn the_connection_test_sends_no_disc_data() {
         None,
         "a test leaves no verdict"
     );
+}
+
+// ── 3xx, unreadable answers, the scheme's spelling ─────────────────────
+
+// Only 404, 422 and a 200 without a key are contracted misses; a redirect is not followed,
+// so the service never looked the disc up.
+#[test]
+fn a_redirect_is_a_service_failure_not_a_miss() {
+    use libfreemkv::error as c;
+    for status in [301u16, 302, 307, 308] {
+        let got = interpret_reply(Ok(reply(status, "{}")), &BareCtx, 1).map_err(|e| e.code());
+        assert_eq!(got, Err(c::E_KEY_SERVICE_SERVER_ERROR), "HTTP {status}");
+        let got = interpret_check(Ok(reply(status, "")), 1).map_err(|e| e.code());
+        assert_eq!(got, Err(c::E_KEY_SERVICE_SERVER_ERROR), "check {status}");
+    }
+}
+
+// An answer the client cannot read is still an answer: it is not retried for 60 s.
+#[test]
+fn an_unreadable_answer_is_not_a_transport_failure() {
+    clear_decode_reachability();
+    let err = send_failure(&ureq::Error::LargeResponseHeader(70_000, 65_536), 1);
+    assert_eq!(err.code(), libfreemkv::error::E_KEY_SERVICE_BAD_REPLY);
+    assert_eq!(take_last_decode_reachability(), None);
+}
+
+// RFC 3986 §3.1: a scheme's case does not matter. Cleartext http stays refused in any case.
+#[test]
+fn the_https_scheme_is_accepted_in_any_case() {
+    for url in ["HTTPS://8.8.8.8/keys", "Https://8.8.8.8/keys"] {
+        assert_eq!(check_keyserver_url_static(url), Ok(()), "{url}");
+        assert_eq!(check_keyserver_url(url), Ok(()), "{url}");
+
+        let addr = stub_server(Stub::Answer(200));
+        let mut src = OnlineSource::new(url, "tok");
+        src.test_net = Some(TestNet {
+            resolve: Arc::new(move || Ok(vec![addr])),
+            post_url: "http://case.test/keys".into(),
+            idle: T_IDLE,
+        });
+        assert_eq!(
+            src.get_unit_keys(&ctx_with_mkb(0)).map_err(|e| e.code()),
+            Ok(Vec::new()),
+            "{url}"
+        );
+    }
+    for url in ["http://8.8.8.8/keys", "HTTP://8.8.8.8/keys"] {
+        assert!(check_keyserver_url_static(url).is_err(), "{url}");
+    }
+}
+
+// ── What is sent, and what a key reply becomes ─────────────────────────
+
+struct FullCtx;
+impl ResolveCtx for FullCtx {
+    fn disc_hash(&self) -> &str {
+        "0x422EB"
+    }
+    fn title(&self) -> Option<&str> {
+        None
+    }
+    fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
+        Some(libfreemkv::aacs::types::Vid([0x42; 16]))
+    }
+    fn mkb(&self) -> Result<&[u8], Error> {
+        Ok(b"mkb bytes")
+    }
+    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
+        Ok(&[[0x11; 16], [0x22; 16]])
+    }
+    fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
+        Ok((0..MIN_SAMPLE_UNITS).map(|i| vec![i as u8; 16]).collect())
+    }
+    fn unit_key_ro(&self) -> &[u8] {
+        b"key file bytes"
+    }
+}
+
+#[test]
+fn the_request_carries_the_key_file_mkb_vid_and_samples() {
+    let (addr, rx) = body_capture_stub();
+    let src = source_via("fields.test", T_IDLE, move || Ok(vec![addr]));
+    src.query_with(&FullCtx, &Halt::new()).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    assert_eq!(body["inf_b64"], b64(b"key file bytes"));
+    assert_eq!(body["mkb_b64"], b64(b"mkb bytes"));
+    assert_eq!(body["vid_b64"], b64(&[0x42; 16]));
+    let units: Vec<String> = (0..MIN_SAMPLE_UNITS).map(|i| b64(&[i as u8; 16])).collect();
+    assert_eq!(body["units_b64"], serde_json::json!(units));
+}
+
+// The whole path: a VUK reply is turned into keys with the title keys read before the POST.
+#[test]
+fn a_key_reply_comes_back_through_get_unit_keys() {
+    let addr = stub_server(Stub::Body(r#"{"VUK":"0f0e0d0c0b0a09080706050403020100"}"#));
+    let src = source_via("vuk-e2e.test", T_IDLE, move || Ok(vec![addr]));
+    let vuk = parse_uk("0f0e0d0c0b0a09080706050403020100").unwrap();
+    assert_eq!(
+        src.get_unit_keys(&FullCtx).unwrap(),
+        crate::uks_from_vuk(&vuk, &[[0x11; 16], [0x22; 16]])
+    );
+
+    let addr = stub_server(Stub::Body(r#"{"UK":["000102030405060708090a0b0c0d0e0f"]}"#));
+    let src = source_via("uk-e2e.test", T_IDLE, move || Ok(vec![addr]));
+    let keys = src.get_unit_keys(&FullCtx).unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].key[15], 0x0f);
 }

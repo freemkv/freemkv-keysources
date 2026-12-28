@@ -2267,3 +2267,128 @@ fn a_keydb_files_device_key_derives_unit_keys() {
         pool_expected()
     );
 }
+
+// The resolver calls `resolve_unit_keys`, which has its own error match.
+#[test]
+fn resolve_unit_keys_reports_a_keydb_that_cannot_be_used() {
+    let dir = scratch("resolve-failures");
+    let corrupt = dir.join("keydb.cfg");
+    std::fs::write(&corrupt, [0xffu8, 0xfe]).unwrap();
+    let code = |p: &std::path::Path| {
+        KeydbSource::new(p)
+            .resolve_unit_keys(&ctx(HASH, Vec::new(), None))
+            .map(|r| r.matched)
+            .map_err(|e| e.code())
+    };
+    assert_eq!(code(&corrupt), Err(libfreemkv::error::E_KEYDB_INVALID));
+    assert_eq!(code(&dir), Err(libfreemkv::error::E_KEYDB_LOAD));
+    assert_eq!(code(&dir.join("absent.cfg")), Ok(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_unit_keys_reports_a_stop_as_a_stop() {
+    let path = scratch("resolve-stop").join("keydb.cfg");
+    make_fifo(&path);
+    let src = KeydbSource::new(&path);
+    let stopped = bounded(move || {
+        let halt = libfreemkv::Halt::new();
+        halt.cancel();
+        src.resolve_unit_keys(&HaltCtx(ctx(HASH, Vec::new(), None), halt))
+            .map(|r| r.matched)
+    });
+    assert!(matches!(stopped, Err(Error::Halted)));
+    // Let the reader thread, still blocked on the pipe, finish.
+    feed(&path, one_row(0x01).as_bytes());
+}
+
+#[test]
+fn save_writes_the_text_of_a_gzipped_keydb() {
+    use std::io::Write as _;
+    let dir = scratch("save-gz-ok");
+    let src = KeydbSource::new(dir.join("k.cfg"));
+    let body = "0xDEADBEEFDEADBEEFDEADBEEFDEADBEEF = Test\n";
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(body.as_bytes()).unwrap();
+    let saved = src.save(&gz.finish().unwrap()).expect("a gzip keydb saves");
+    assert_eq!(saved.entries, 1);
+    assert_eq!(std::fs::read_to_string(dir.join("k.cfg")).unwrap(), body);
+}
+
+// An HD DVD title-key file with a title key in each of `slots` (1-based).
+fn vtkf(slots: &[u32]) -> Vec<u8> {
+    let mut d = vec![0u8; 2480];
+    d[..12].copy_from_slice(b"DVD_HD_V_TKF");
+    for &slot in slots {
+        let at = 0x80 + (slot as usize - 1) * 36;
+        d[at] = 0x80;
+        d[at + 4..at + 20].fill(slot as u8);
+    }
+    d
+}
+
+struct HdCtx(MockCtx, Vec<u8>);
+impl ResolveCtx for HdCtx {
+    fn disc_hash(&self) -> &str {
+        self.0.disc_hash()
+    }
+    fn title(&self) -> Option<&str> {
+        None
+    }
+    fn vid(&self) -> Option<Vid> {
+        None
+    }
+    fn mkb(&self) -> Result<&[u8], Error> {
+        self.0.mkb()
+    }
+    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
+        self.0.enc_title_keys()
+    }
+    fn samples(&self, n: usize) -> Result<Vec<Vec<u8>>, Error> {
+        self.0.samples(n)
+    }
+    fn unit_key_ro(&self) -> &[u8] {
+        &self.1
+    }
+}
+
+// An HD DVD keydb row numbers its keys by slot; `UnitKey::idx` is the position among the
+// slots that hold a key.
+#[test]
+fn hd_dvd_stored_keys_are_indexed_by_position_not_slot() {
+    let got = |unit_keys: Vec<(u32, [u8; 16])>| {
+        let mut e = blank_entry(HASH);
+        e.unit_keys = unit_keys;
+        let db = db_with(e, Vec::new());
+        let ctx = HdCtx(ctx(HASH, Vec::new(), None), vtkf(&[2, 3]));
+        KeydbSource::unit_keys_from(&db, &ctx)
+            .iter()
+            .map(|u| u.idx)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(got(vec![(2, [0xA; 16]), (3, [0xB; 16])]), [0, 1]);
+    // A row numbering a slot the disc does not fill is not numbered by slot.
+    assert_eq!(got(vec![(1, [0xA; 16]), (2, [0xB; 16])]), [0, 1]);
+}
+
+// A stored VUK that is wrong must not hide the stored Media Key and VID beside it.
+#[test]
+fn a_stored_vuk_is_backed_by_the_stored_media_key() {
+    let (mk, vid) = ([0x77u8; 16], [0x42u8; 16]);
+    let wrong = [0x11u8; 16];
+    let enc = vec![[0x31u8; 16]];
+    let mut e = blank_entry(HASH);
+    e.vuk = Some(wrong);
+    e.media_key = Some(mk);
+    e.vid = Some(vid);
+    let db = db_with(e, Vec::new());
+    let got: Vec<[u8; 16]> = KeydbSource::unit_keys_from(&db, &ctx(HASH, enc.clone(), None))
+        .iter()
+        .map(|u| u.key)
+        .collect();
+    let want = [
+        crate::uks_from_vuk(&wrong, &enc)[0].key,
+        crate::uks_from_vuk(&derive_vuk(&mk, &vid), &enc)[0].key,
+    ];
+    assert_eq!(got, want);
+}
