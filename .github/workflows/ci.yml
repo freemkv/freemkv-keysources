@@ -44,8 +44,8 @@ concurrency:
 # the same reason the binary crates omit it. The lock that has to hold is the one
 # release-orchestrate.yml regenerates in each consuming binary.
 
-# Jobs listed in the variable CI_LINUX_ARM (ids, comma-separated, no spaces) run on our
-# own machines; the others, and every pull request from a fork, run on GitHub's.
+# Runner: a job listed in CI_NATIVE, else in CI_LINUX_ARM (comma-separated, no spaces), runs on our
+# own machines. Entries are the names runs-on tests, not always job ids. Unlisted and forks: GitHub.
 jobs:
   # Single source of truth for the MSRV — read rust-version from Cargo.toml once
   # and export it; MSRV-bound jobs consume needs.resolve-msrv.outputs.v. clippy
@@ -103,10 +103,11 @@ jobs:
       # fmt runs on the MSRV pin; clippy runs on stable so new-lint debt is a
       # blocking gate the pinned toolchain would hide. Stable is installed first
       # for clippy; the MSRV pin goes second so it stays fmt's default toolchain.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
+          toolchain: stable
           components: clippy
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
           components: rustfmt
@@ -131,7 +132,7 @@ jobs:
           checkout: libfreemkv freemkv-unlock
           patch: libfreemkv freemkv-unlock
           self: freemkv-keysources
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
       - uses: Swatinem/rust-cache@v2
@@ -156,8 +157,12 @@ jobs:
           checkout: libfreemkv freemkv-unlock
           patch: libfreemkv freemkv-unlock
           self: freemkv-keysources
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@cargo-deny
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@4ce04ff71051d1d43b3c1166c70c1e8a958d8dc9 # v2
+        with:
+          tool: cargo-deny
       # Run from the repo dir so the generated .cargo/config.toml path patches apply.
       - run: cargo deny --all-features check advisories bans licenses sources
         working-directory: freemkv-keysources
@@ -180,14 +185,16 @@ jobs:
           checkout: libfreemkv freemkv-unlock
           patch: libfreemkv freemkv-unlock
           self: freemkv-keysources
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: freemkv-keysources
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@4ce04ff71051d1d43b3c1166c70c1e8a958d8dc9 # v2
+        with:
+          tool: cargo-llvm-cov
       - run: cargo llvm-cov --workspace --lcov --output-path lcov.info
         working-directory: freemkv-keysources
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
