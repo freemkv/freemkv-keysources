@@ -132,8 +132,9 @@ fn split_authority(url: &str) -> Result<(String, u16), (GuardFail, String)> {
 pub fn clean_pasted(text: &str) -> String {
     let invisible = |c: char| {
         c.is_control()
-            || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}' | '\u{feff}')
     };
     let kept: String = text.chars().filter(|c| !invisible(*c)).collect();
     kept.trim().to_string()
@@ -443,8 +444,10 @@ struct Wire {
     connected: bool,
     /// Bytes written, headers included.
     sent: u64,
-    /// The first byte of the answer arrived.
+    /// The first byte of the answer arrived. Set above TLS: a handshake is no answer.
     answered: bool,
+    /// The connection ended or failed while the answer was read.
+    ended: bool,
 }
 
 thread_local! {
@@ -455,6 +458,7 @@ thread_local! {
             connected: false,
             sent: 0,
             answered: false,
+            ended: false,
         })
     };
 }
@@ -572,7 +576,11 @@ impl<In: Transport> Transport for IdleTransport<In> {
         } else {
             self.idle
         };
-        let progressed = self.inner.await_input(within(timeout, bound))?;
+        let result = self.inner.await_input(within(timeout, bound));
+        if !matches!(result, Ok(true)) {
+            on_wire(|w| w.ended = true);
+        }
+        let progressed = result?;
         if progressed {
             if self.awaiting_reply {
                 let wire = on_wire(|w| w.answered = true);
@@ -1093,6 +1101,14 @@ impl PostJob {
             ),
             // A Stop: the caller has its own `Halted`.
             Err(Error::Halted) => {}
+            Err(e @ Error::KeyServiceUnauthorized) => tracing::warn!(
+                target: "freemkv::keysource",
+                phase = "keyserver_post",
+                error_code = e.code(),
+                has_token = !self.secret.is_empty(),
+                "the key service rejected the token, so a missing, wrong or expired token is \
+                 the likely reason it gave no key; the answer stays \"no key\""
+            ),
             Err(e) => tracing::warn!(
                 target: "freemkv::keysource",
                 phase = "keyserver_post",
@@ -1289,14 +1305,17 @@ pub fn set_last_decode_reachability(outcome: Option<DecodeReachability>) {
     LAST_DECODE_REACHABILITY.with(|c| c.set(outcome));
 }
 
-// Map a key-service HTTP status into the operator action it implies: 401/403
-// fix credentials, 429 back off, 5xx wait — none of them is "no key" (the
-// definitive 404/422 misses are handled before this function).
+// Map a key-service HTTP status into the operator action it implies: 401/403 fix
+// credentials, 429 back off, 5xx/408/425 wait, any other 3xx/4xx check the URL. None is
+// "no key" (the definitive 404/422 misses are handled before this function).
 fn classify_http_status(code: u16) -> Error {
     match code {
         401 | 403 => Error::KeyServiceUnauthorized,
         429 => Error::KeyServiceRateLimited,
-        _ => Error::KeyServiceServerError,
+        408 | 425 | 500..=599 => Error::KeyServiceServerError,
+        // A redirect, or a request the other end does not know: a wrong URL, or no key
+        // service behind it. Waiting changes nothing.
+        _ => Error::KeyServiceBadReply,
     }
 }
 
@@ -1323,12 +1342,23 @@ fn classify_send_error(e: &ureq::Error, wire: Wire) -> Error {
         U::Http(_) | U::BadUri(_) | U::RequireHttpsOnly(_) => Error::KeyServiceUrlInvalid,
         U::HostNotFound => Error::KeyServiceHostNotFound,
         U::Tls(_) | U::Rustls(_) | U::TlsRequired => Error::KeyServiceTls,
-        // rustls reports a failed handshake (an untrusted certificate) through this kind.
-        U::Io(io) if io.kind() == ErrorKind::InvalidData => Error::KeyServiceTls,
         U::Timeout(_) if wire.was_connected() => Error::KeyServiceTimeout,
-        U::Io(io) if io.kind() == ErrorKind::TimedOut && wire.was_connected() => {
-            Error::KeyServiceTimeout
+        // A compressed answer that is damaged, or that ends too early on a connection that
+        // did not. One the network cut has the kind of the cut, and is judged by it below.
+        U::Decompress(_, io)
+            if io.kind() == ErrorKind::InvalidInput
+                || (io.kind() == ErrorKind::UnexpectedEof && !wire.ended) =>
+        {
+            Error::KeyServiceBadReply
         }
+        U::Io(io) | U::Decompress(_, io) => match io.kind() {
+            // rustls reports a failed handshake (an untrusted certificate) and a later fault
+            // of the secure connection through this one kind.
+            ErrorKind::InvalidData if wire.answered => Error::KeyServiceBadReply,
+            ErrorKind::InvalidData if !wire.was_connected() => Error::KeyServiceTls,
+            ErrorKind::TimedOut if wire.was_connected() => Error::KeyServiceTimeout,
+            _ => Error::KeyServiceUnavailable,
+        },
         U::Protocol(_) | U::LargeResponseHeader(..) => Error::KeyServiceBadReply,
         // ureq's enum is non_exhaustive; what is left all means no connection, or a cut one.
         _ => Error::KeyServiceUnavailable,
@@ -1459,7 +1489,7 @@ fn interpret_reply(
                 );
                 return Ok(Vec::new());
             }
-            // 401/403/429/5xx demand different operator actions; collapsing them is why a
+            // The other statuses demand different operator actions; collapsing them is why a
             // 502 was read as "no key".
             return Err(http_failure(code, elapsed_ms));
         }
