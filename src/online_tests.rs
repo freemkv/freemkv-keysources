@@ -431,7 +431,8 @@ fn http_5xx_is_a_source_failure_not_a_missing_key() {
 }
 
 // Each status maps to a DIFFERENT operator action: fix the token
-// (401/403), back off (429), wait (5xx). Definitive misses bypass this mapping.
+// (401/403), back off (429), wait (5xx, 408, 425), check the URL (the rest). Definitive
+// misses bypass this mapping.
 #[test]
 fn http_status_maps_to_the_operator_action() {
     let cases: &[(u16, u16)] = &[
@@ -440,7 +441,20 @@ fn http_status_maps_to_the_operator_action() {
         (429, libfreemkv::error::E_KEY_SERVICE_RATE_LIMITED),
         (500, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
         (502, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
-        (400, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
+        (503, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
+        (504, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
+        // The two 4xx that ask for the same request again later.
+        (408, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
+        (425, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
+        // Waiting does not help: the URL is wrong, or no key service is behind it.
+        (301, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
+        (308, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
+        (400, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
+        (405, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
+        (410, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
+        (413, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
+        (415, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
+        (499, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
     ];
     for (status, want) in cases {
         assert_eq!(
@@ -1180,20 +1194,37 @@ enum Stub {
     Body(&'static str),
 }
 
-fn read_head(sock: &mut std::net::TcpStream) -> usize {
+// Reads one request head and returns it as sent.
+fn read_head_text(sock: &mut std::net::TcpStream) -> String {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
         match sock.read(&mut byte) {
-            Ok(0) | Err(_) => return 0,
+            Ok(0) | Err(_) => return String::new(),
             Ok(_) => head.push(byte[0]),
         }
     }
-    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+// Every value a request head gives the header `name`.
+fn header_values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
     head.lines()
-        .find_map(|l| l.strip_prefix("content-length:"))
-        .and_then(|v| v.trim().parse().ok())
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+        .collect()
+}
+
+fn body_len(head: &str) -> usize {
+    header_values(head, "content-length")
+        .first()
+        .and_then(|v| v.parse().ok())
         .unwrap_or(0)
+}
+
+fn read_head(sock: &mut std::net::TcpStream) -> usize {
+    body_len(&read_head_text(sock))
 }
 
 fn read_body(sock: &mut std::net::TcpStream, mut left: usize, chunk: usize, gap: Duration) {
@@ -2270,7 +2301,16 @@ fn a_failed_request_is_told_apart_by_what_failed() {
         connected: true,
         ..Wire::default()
     };
+    let sent = Wire {
+        sent: 99,
+        ..connected
+    };
+    let answered = Wire {
+        answered: true,
+        ..sent
+    };
     let io = |kind| ureq::Error::Io(Io::from(kind));
+    let gzip = |kind| ureq::Error::Decompress("gzip", Io::from(kind));
     for (e, wire, want) in [
         (
             io(K::ConnectionRefused),
@@ -2284,6 +2324,17 @@ fn a_failed_request_is_told_apart_by_what_failed() {
         ),
         (io(K::InvalidData), Wire::default(), c::E_KEY_SERVICE_TLS),
         (ureq::Error::Tls("x"), Wire::default(), c::E_KEY_SERVICE_TLS),
+        // A TLS fault after the request went out: something was sent, so never E7038.
+        (io(K::InvalidData), answered, c::E_KEY_SERVICE_BAD_REPLY),
+        (io(K::InvalidData), sent, c::E_KEY_SERVICE_UNAVAILABLE),
+        // A compressed reply: damaged, or cut off or stalled on the way.
+        (gzip(K::InvalidInput), answered, c::E_KEY_SERVICE_BAD_REPLY),
+        (
+            gzip(K::ConnectionReset),
+            answered,
+            c::E_KEY_SERVICE_UNAVAILABLE,
+        ),
+        (gzip(K::TimedOut), answered, c::E_KEY_SERVICE_TIMEOUT),
         (
             ureq::Error::HostNotFound,
             Wire::default(),
@@ -2397,13 +2448,17 @@ fn the_connection_test_sends_no_disc_data() {
 // Only 404, 422 and a 200 without a key are contracted misses; a redirect is not followed,
 // so the service never looked the disc up.
 #[test]
-fn a_redirect_is_a_service_failure_not_a_miss() {
+fn a_redirect_is_a_bad_reply_not_a_miss() {
     use libfreemkv::error as c;
     for status in [301u16, 302, 307, 308] {
         let got = interpret_reply(Ok(reply(status, "{}")), &BareCtx, 1).map_err(|e| e.code());
-        assert_eq!(got, Err(c::E_KEY_SERVICE_SERVER_ERROR), "HTTP {status}");
+        assert_eq!(got, Err(c::E_KEY_SERVICE_BAD_REPLY), "HTTP {status}");
+        assert_eq!(
+            take_last_decode_reachability(),
+            Some(DecodeReachability::Status(status))
+        );
         let got = interpret_check(Ok(reply(status, "")), 1).map_err(|e| e.code());
-        assert_eq!(got, Err(c::E_KEY_SERVICE_SERVER_ERROR), "check {status}");
+        assert_eq!(got, Err(c::E_KEY_SERVICE_BAD_REPLY), "check {status}");
     }
 }
 
@@ -2549,25 +2604,32 @@ fn the_logged_address_kinds_tell_a_local_filter_from_the_internet() {
 
 // ── A 404 to a key request: one connection test says whether the token is good ──
 
+/// One request as a stub received it.
+struct Request {
+    head: String,
+    body: String,
+}
+
 /// A key service answering one request per connection with the next of `statuses` (0: never
-/// answers). It keeps each request's body; once the list is used up it refuses connections.
-fn scripted_service(statuses: &'static [u16]) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+/// answers). It keeps each request; once the list is used up it refuses connections.
+fn scripted_service(statuses: &'static [u16]) -> (SocketAddr, Arc<Mutex<Vec<Request>>>) {
     use std::io::Write as _;
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
     let addr = listener.local_addr().expect("address");
-    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen: Arc<Mutex<Vec<Request>>> = Arc::default();
     let requests = seen.clone();
     std::thread::spawn(move || {
         for &status in statuses {
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
             };
-            let mut body = vec![0u8; read_head(&mut sock)];
+            let head = read_head_text(&mut sock);
+            let mut body = vec![0u8; body_len(&head)];
             let _ = sock.read_exact(&mut body);
-            requests
-                .lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&body).into_owned());
+            requests.lock().unwrap().push(Request {
+                head,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
             if status == 0 {
                 std::thread::sleep(STUB_HOLD);
                 return;
@@ -2601,8 +2663,8 @@ fn a_404_is_followed_by_one_connection_test_per_source() {
     }
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 3, "two key requests and one test");
-    assert_eq!(seen[1], CHECK_BODY);
-    assert_ne!(seen[2], CHECK_BODY);
+    assert_eq!(seen[1].body, CHECK_BODY);
+    assert_ne!(seen[2].body, CHECK_BODY);
 }
 
 // Whatever becomes of the test, the answer stays the miss the service gave.
@@ -2667,4 +2729,230 @@ fn a_stop_during_the_connection_test_is_a_stop() {
         out.expect_err("stopped, not a miss").code(),
         libfreemkv::error::E_HALTED
     );
+}
+
+// ── The headers as sent, and what the log says of a rejected token ─────
+
+// The key request, the test after its 404 and the connection test all go out through the one
+// `send`: each carries the token and the type of its body.
+#[test]
+fn every_request_carries_the_token_and_its_content_type() {
+    let (addr, seen) = scripted_service(&[404, 204, 204]);
+    let src = source_via("headers.test", T_IDLE, move || Ok(vec![addr]));
+    assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
+    assert_eq!(
+        src.test_connection().unwrap(),
+        KeyserverAnswer::TokenAccepted
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    for r in seen.iter() {
+        let sent = |name| header_values(&r.head, name);
+        assert_eq!(sent("authorization"), ["Bearer s3cr3t"], "{}", r.body);
+        assert_eq!(sent("content-type"), ["application/json"], "{}", r.body);
+    }
+}
+
+#[test]
+fn without_a_token_no_authorization_header_is_sent() {
+    let (addr, seen) = scripted_service(&[200]);
+    let mut src = source_via("no-token.test", T_IDLE, move || Ok(vec![addr]));
+    src.secret = String::new();
+    assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(header_values(&seen[0].head, "authorization").is_empty());
+}
+
+// Collects every event's fields, so a test can read what a log line says.
+struct LogCapture(Arc<Mutex<String>>);
+
+struct LogFields<'a>(&'a mut String);
+
+impl tracing::field::Visit for LogFields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        event.record(&mut LogFields(&mut log));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+// What a key request answered with `statuses` logs. It runs here, not on a worker: the
+// subscriber is this thread's.
+fn key_request_log(host: &str, statuses: &'static [u16]) -> String {
+    let (addr, _seen) = scripted_service(statuses);
+    let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
+    let job = PostJob {
+        url: src.base_url.clone(),
+        secret: src.secret.clone(),
+        body: serde_json::json!({}),
+        title_keys: TitleKeysCtx(None),
+        agents: src.agent.clone(),
+        halt: Halt::new(),
+        progress: None,
+        token_checked: src.token_checked.clone(),
+        test_net: src.test_net.clone(),
+    };
+    let log = Arc::new(Mutex::new(String::new()));
+    // A second live dispatcher keeps tracing from caching another test thread's "no one
+    // is listening" for the callsite.
+    let _other = tracing::Dispatch::new(LogCapture(Arc::default()));
+    let (answer, reachability) =
+        tracing::subscriber::with_default(LogCapture(log.clone()), || job.run());
+    assert!(answer.expect("still a miss").is_empty(), "{host}");
+    assert_eq!(reachability, Some(DecodeReachability::Status(404)));
+    log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+// A 401 to the test is a verdict on the token. "Could not be tested" sent the user to look
+// for a network fault or a missing key.
+#[test]
+fn the_log_says_when_the_service_rejected_the_token_after_a_404() {
+    for (host, statuses) in [
+        ("toklog401.test", &[404, 401][..]),
+        ("toklog403.test", &[404, 403][..]),
+    ] {
+        let log = key_request_log(host, statuses);
+        assert!(log.contains("rejected the token"), "{host}: {log}");
+        assert!(!log.contains("could not be tested"), "{host}: {log}");
+        assert!(!log.contains("s3cr3t"), "{host}: the token is in the log");
+    }
+    let log = key_request_log("toklog503.test", &[404, 503]);
+    assert!(log.contains("could not be tested"), "{log}");
+    assert!(!log.contains("rejected the token"), "{log}");
+}
+
+// ── Compressed answers and faults of the secure connection ─────────────
+
+/// Reads one whole request, sends `reply` as it is and closes the connection.
+fn raw_reply_stub(reply: Vec<u8>) -> SocketAddr {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let addr = listener.local_addr().expect("address");
+    std::thread::spawn(move || {
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let len = read_head(&mut sock);
+        read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
+        let _ = sock.write_all(&reply);
+        let _ = sock.flush();
+    });
+    addr
+}
+
+// A damaged compressed body is an answer that cannot be read (E7041): only one that the
+// network cut off is a failed connection, which is asked again.
+#[test]
+fn a_damaged_compressed_answer_is_told_apart_from_a_cut_one() {
+    use libfreemkv::error as c;
+    use std::io::Write as _;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(br#"{"UK":["000102030405060708090a0b0c0d0e0f"]}"#)
+        .unwrap();
+    let whole = gz.finish().unwrap();
+    let n = whole.len();
+    // The checksum is in the last eight bytes.
+    let mut damaged = whole.clone();
+    damaged[n - 8] ^= 0xff;
+    let short = whole[..n - 10].to_vec();
+    let half = whole[..n / 2].to_vec();
+    let not_gzip = b"<html>gateway</html>".to_vec();
+    for (host, sent, promised, want, transport) in [
+        ("gz-whole.test", whole, n, Ok(1), false),
+        (
+            "gz-damaged.test",
+            damaged,
+            n,
+            Err(c::E_KEY_SERVICE_BAD_REPLY),
+            false,
+        ),
+        // The reply is complete; what it holds is not.
+        (
+            "gz-short.test",
+            short,
+            n - 10,
+            Err(c::E_KEY_SERVICE_BAD_REPLY),
+            false,
+        ),
+        (
+            "gz-not.test",
+            not_gzip,
+            20,
+            Err(c::E_KEY_SERVICE_BAD_REPLY),
+            false,
+        ),
+        (
+            "gz-cut.test",
+            half,
+            n,
+            Err(c::E_KEY_SERVICE_UNAVAILABLE),
+            true,
+        ),
+    ] {
+        let mut reply = format!(
+            "HTTP/1.1 200 X\r\nContent-Encoding: gzip\r\nContent-Length: {promised}\r\n\
+             Connection: close\r\n\r\n"
+        )
+        .into_bytes();
+        reply.extend_from_slice(&sent);
+        let addr = raw_reply_stub(reply);
+        let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
+        let got = src.get_unit_keys(&ctx_with_mkb(0));
+        assert_eq!(got.map(|k| k.len()).map_err(|e| e.code()), want, "{host}");
+        assert_eq!(src.last_failure_was_transport(), transport, "{host}");
+    }
+}
+
+// The bytes of a failed TLS handshake are no answer: nothing was sent, so this stays E7038.
+#[test]
+fn a_failed_tls_handshake_is_no_answer() {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let addr = listener.local_addr().expect("address");
+    std::thread::spawn(move || {
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf);
+        let _ = sock.write_all(b"HTTP/1.1 400 this is not TLS\r\n\r\n");
+        // Until the client hangs up, so that no reset overtakes the reply.
+        while matches!(sock.read(&mut buf), Ok(n) if n > 0) {}
+    });
+    let mut src = source_via("not-tls.test", T_IDLE, move || Ok(vec![addr]));
+    if let Some(net) = src.test_net.as_mut() {
+        net.post_url = "https://not-tls.test/keys".into();
+    }
+    let err = src
+        .get_unit_keys(&ctx_with_mkb(0))
+        .expect_err("no TLS on the other end");
+    assert_eq!(err.code(), libfreemkv::error::E_KEY_SERVICE_TLS);
+}
+
+// Bidi isolates and the Arabic letter mark come along from web pages and chats and show
+// nothing: one left in the token or URL failed every lookup with E7036 or E7035.
+#[test]
+fn pasted_bidi_marks_are_removed() {
+    for mark in ['\u{61c}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'] {
+        let wrapped = |text: &str| format!("{mark}{text}{mark}");
+        assert_eq!(clean_pasted(&wrapped("s3cr3t")), "s3cr3t", "{mark:?}");
+        let src = OnlineSource::new(wrapped("https://8.8.8.8/keys"), wrapped("s3cr3t"));
+        assert!(src.check_config().is_ok(), "{mark:?}");
+    }
 }
