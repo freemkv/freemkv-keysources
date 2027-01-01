@@ -1249,19 +1249,21 @@ fn atomic_update_never_follows_or_removes_an_existing_temp_symlink() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn write_atomic_failure_when_temp_file_cannot_be_created() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = scratch("write-atomic-unwritable");
+    // The temp file's parent is a file, so no user, root included, can create it: open_temp's
+    // non-retry error branch (not AlreadyExists).
+    let parent = dir.join("not-a-dir");
+    std::fs::write(&parent, "").unwrap();
     let target = dir.join("keydb.cfg");
-    // Read-only parent: open_temp fails with PermissionDenied (not
-    // AlreadyExists), covering its non-retry error branch via write_atomic_named.
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let result = write_atomic(&target, "0xAAAA = x\n");
-    // Restore write permission so the scratch dir can be cleaned up by a
-    // later test run regardless of outcome here.
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut asked = 0;
+    let result = write_atomic_named(&target, "0xAAAA = x\n", &mut || {
+        asked += 1;
+        parent.join("keydb.tmp")
+    });
+    assert_eq!(asked, 1, "no retry");
+    assert!(!target.exists());
     assert!(matches!(result, Err(Error::KeydbWrite { .. })));
 }
 
