@@ -1,20 +1,32 @@
 use super::*;
 use std::net::Ipv4Addr;
+use std::sync::atomic::AtomicU64;
 
-// host_certs() must return empty WITHOUT touching the network. Uses a
-// non-empty base URL to prove the empty result is the deliberate no-op
-// stub, not merely "no service configured".
+// Without both a usable URL and a token nothing is looked up or sent, and the answer is "none".
 #[test]
-fn host_certs_is_noop_empty_no_network() {
-    let src = OnlineSource::new("http://example.test/keys", "secret");
-    assert!(
-        KeySource::host_certs(&src, None).is_empty(),
-        "online host_certs must be an empty no-op (no network)"
-    );
-    assert!(
-        KeySource::host_certs(&src, Some(68)).is_empty(),
-        "still empty regardless of the MKB generation"
-    );
+fn host_certs_sends_nothing_without_a_usable_url_and_token() {
+    for (url, token) in [
+        ("", "s3cr3t"),
+        ("https://hc-noconfig.test/decode", ""),
+        ("http://hc-noconfig.test/decode", "s3cr3t"),
+        ("https://hc-noconfig.test/decode", "s3c r3t"),
+        ("https://hc-noconfig.test/keys", "s3cr3t"),
+    ] {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let count = lookups.clone();
+        let mut src = OnlineSource::new(url, token);
+        src.test_net = Some(TestNet {
+            resolve: Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                Err((GuardFail::Unreachable, String::new()))
+            }),
+            post_url: "http://hc-noconfig.test/decode".into(),
+            idle: T_IDLE,
+        });
+        assert!(KeySource::host_certs(&src, None).is_empty(), "{url}");
+        assert!(KeySource::host_certs(&src, Some(68)).is_empty(), "{url}");
+        assert_eq!(lookups.load(Ordering::SeqCst), 0, "{url}");
+    }
 }
 
 // ── resolve_and_guard ──────────────────────────────────────────────────
@@ -2798,15 +2810,12 @@ fn key_request_log(host: &str, statuses: &'static [u16]) -> String {
     let (addr, _seen) = scripted_service(statuses);
     let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
     let job = PostJob {
-        url: src.base_url.clone(),
-        secret: src.secret.clone(),
+        endpoint: src.endpoint(),
         body: serde_json::json!({}),
         title_keys: TitleKeysCtx(None),
-        agents: src.agent.clone(),
         halt: Halt::new(),
         progress: None,
         token_checked: src.token_checked.clone(),
-        test_net: src.test_net.clone(),
     };
     let log = Arc::new(Mutex::new(String::new()));
     // A second live dispatcher keeps tracing from caching another test thread's "no one
@@ -2954,5 +2963,578 @@ fn pasted_bidi_marks_are_removed() {
         assert_eq!(clean_pasted(&wrapped("s3cr3t")), "s3cr3t", "{mark:?}");
         let src = OnlineSource::new(wrapped("https://8.8.8.8/keys"), wrapped("s3cr3t"));
         assert!(src.check_config().is_ok(), "{mark:?}");
+    }
+}
+
+// ── GET /hostcert ──────────────────────────────────────────────────────
+
+/// Long enough that only the test's own action ends a wait for a slow stub.
+const T_CERT_IDLE: Duration = Duration::from_secs(15);
+
+// A synthetic certificate and key as the service writes them.
+fn cert_hex() -> String {
+    format!("02{}", "c7".repeat(91))
+}
+
+fn priv_hex() -> String {
+    "5e".repeat(20)
+}
+
+fn cert_json(cert: &str, private: &str) -> String {
+    format!(r#"{{"cert":"{cert}","priv":"{private}"}}"#)
+}
+
+fn good_reply() -> (u16, String) {
+    (200, cert_json(&cert_hex(), &priv_hex()))
+}
+
+fn bare(status: u16) -> (u16, String) {
+    (status, String::new())
+}
+
+/// A service that answers each request `after` its arrival with the next of `replies`, then
+/// with the last one again; status 0 never answers. Also the request heads it has seen.
+fn cert_service(
+    after: Duration,
+    replies: Vec<(u16, String)>,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let heads = seen.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for n in 0.. {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let head = read_head_text(&mut sock);
+            heads.lock().unwrap().push(head);
+            let (status, body) = &replies[n.min(replies.len() - 1)];
+            if *status == 0 {
+                held.push(sock);
+                continue;
+            }
+            std::thread::sleep(after);
+            let location = if (300..400).contains(status) {
+                format!("Location: http://{addr}/elsewhere\r\n")
+            } else {
+                String::new()
+            };
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\n{location}Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let _ = sock.flush();
+        }
+    });
+    (addr, seen)
+}
+
+// A source at `https://{host}/decode`, on a day that does not change. The store is shared by
+// the whole process, so each test has its own hosts.
+fn cert_source(
+    host: &str,
+    idle: Duration,
+    resolve: impl Fn() -> Result<Vec<SocketAddr>, (GuardFail, String)> + Send + Sync + 'static,
+) -> OnlineSource {
+    let mut src = source_via(host, idle, resolve);
+    src.base_url = format!("https://{host}/decode");
+    if let Some(net) = src.test_net.as_mut() {
+        net.post_url = format!("http://{host}/decode");
+    }
+    src.utc_day = || 20_000;
+    src
+}
+
+// What one scan gets from `src`.
+fn scan_cert(src: &OnlineSource) -> Option<HostCert> {
+    let mut certs = src
+        .host_certs_with_halt(None, Some(&Halt::new()))
+        .expect("never fatal");
+    assert!(certs.len() <= 1);
+    certs.pop()
+}
+
+fn cert_key(src: &OnlineSource) -> CertKey {
+    let endpoint = src.host_cert_endpoint().expect("a /decode URL");
+    (endpoint.url, endpoint.secret)
+}
+
+// Callers waiting for the request in flight for `src`.
+fn cert_waiters(src: &OnlineSource) -> usize {
+    let sessions = HOST_CERTS.lock().unwrap_or_else(|e| e.into_inner());
+    match sessions.get(&cert_key(src)).map(|s| &s.state) {
+        Some(CertState::InFlight(flight)) => flight.waiting.load(Ordering::SeqCst),
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_host_cert_is_fetched_once_and_served_to_every_scan() {
+    let (addr, seen) = cert_service(Duration::ZERO, vec![good_reply()]);
+    let src = cert_source("hc-ok.test", T_IDLE, move || Ok(vec![addr]));
+    for _ in 0..3 {
+        let cert = scan_cert(&src).expect("a certificate");
+        assert_eq!(cert.certificate.len(), 92);
+        assert_eq!(cert.certificate[..2], [0x02, 0xc7]);
+        assert_eq!(cert.private_key, [0x5e; 20]);
+        assert!(cert.private_key_v2.is_none() && cert.certificate_v2.is_none());
+    }
+    // Another source for the same service and token, as a second drive has.
+    let other = cert_source("hc-ok.test", T_IDLE, move || Ok(vec![addr]));
+    assert_eq!(KeySource::host_certs(&other, Some(68)).len(), 1);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "one request for all of them");
+    let head = &seen[0];
+    assert!(head.starts_with("GET /hostcert HTTP/1.1\r\n"), "{head}");
+    assert_eq!(header_values(head, "authorization"), ["Bearer s3cr3t"]);
+    for name in ["content-length", "transfer-encoding", "content-type"] {
+        assert!(header_values(head, name).is_empty(), "{name}: no body");
+    }
+}
+
+// These settle the session: no second request before the next UTC day, and a redirect is
+// never followed with the token.
+#[test]
+fn a_refusal_is_not_asked_again_before_the_next_utc_day() {
+    static DAY: AtomicU64 = AtomicU64::new(1);
+    for status in [204u16, 302, 307, 400, 401, 403, 404, 429, 503] {
+        DAY.store(1, Ordering::SeqCst);
+        let (addr, seen) = cert_service(Duration::ZERO, vec![bare(status), good_reply()]);
+        let host = format!("hc-final-{status}.test");
+        let mut src = cert_source(&host, T_IDLE, move || Ok(vec![addr]));
+        src.utc_day = || DAY.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert!(scan_cert(&src).is_none(), "HTTP {status}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "HTTP {status}");
+        DAY.store(2, Ordering::SeqCst);
+        assert!(scan_cert(&src).is_some(), "HTTP {status}: a new day");
+        assert_eq!(seen.lock().unwrap().len(), 2, "HTTP {status}");
+    }
+}
+
+#[test]
+fn a_certificate_is_asked_for_again_on_a_new_utc_day() {
+    static DAY: AtomicU64 = AtomicU64::new(1);
+    let (addr, seen) = cert_service(Duration::ZERO, vec![good_reply()]);
+    let mut src = cert_source("hc-day.test", T_IDLE, move || Ok(vec![addr]));
+    src.utc_day = || DAY.load(Ordering::SeqCst);
+    for (day, requests) in [(1, 1), (1, 1), (2, 2), (2, 2)] {
+        DAY.store(day, Ordering::SeqCst);
+        assert!(scan_cert(&src).is_some());
+        assert_eq!(seen.lock().unwrap().len(), requests, "day {day}");
+    }
+}
+
+#[test]
+fn a_new_token_asks_again() {
+    let (addr, seen) = cert_service(Duration::ZERO, vec![bare(404), good_reply()]);
+    let src = cert_source("hc-token.test", T_IDLE, move || Ok(vec![addr]));
+    assert!(scan_cert(&src).is_none());
+    let mut renewed = cert_source("hc-token.test", T_IDLE, move || Ok(vec![addr]));
+    renewed.secret = "n3w".into();
+    assert!(scan_cert(&renewed).is_some());
+    assert!(scan_cert(&src).is_none(), "the old token's answer stands");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(header_values(&seen[1], "authorization"), ["Bearer n3w"]);
+}
+
+// A fault of the service's own, or silence: the next scan asks once more, then no scan does.
+#[test]
+fn no_answer_allows_one_more_request_by_the_next_scan() {
+    for status in [0u16, 500, 502, 504] {
+        let (addr, seen) = cert_service(Duration::ZERO, vec![bare(status)]);
+        let host = format!("hc-retry-{status}.test");
+        let src = cert_source(&host, T_IDLE, move || Ok(vec![addr]));
+        for requests in [1, 2, 2, 2] {
+            assert!(scan_cert(&src).is_none(), "{status}");
+            assert_eq!(seen.lock().unwrap().len(), requests, "{status}");
+        }
+    }
+    let (addr, seen) = cert_service(Duration::ZERO, vec![bare(500), good_reply()]);
+    let src = cert_source("hc-recovers.test", T_IDLE, move || Ok(vec![addr]));
+    assert!(scan_cert(&src).is_none());
+    for _ in 0..2 {
+        assert!(scan_cert(&src).is_some());
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+// The same for a connection that is refused, an answer cut off half way and a failed lookup.
+#[test]
+fn a_connection_that_fails_allows_one_more_request() {
+    let refused: SocketAddr = ([127, 0, 0, 1], 1).into();
+    let cut =
+        raw_reply_stub(b"HTTP/1.1 200 X\r\nContent-Length: 250\r\n\r\n{\"cert\":\"02".to_vec());
+    for (host, addrs) in [
+        ("hc-refused.test", Some(vec![refused])),
+        ("hc-cut.test", Some(vec![cut])),
+        ("hc-nodns.test", None),
+    ] {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let count = lookups.clone();
+        let src = cert_source(host, T_IDLE, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            addrs.clone().ok_or((GuardFail::Unreachable, String::new()))
+        });
+        for tries in [1, 2, 2, 2] {
+            assert!(scan_cert(&src).is_none(), "{host}");
+            assert_eq!(lookups.load(Ordering::SeqCst), tries, "{host}");
+        }
+    }
+}
+
+#[test]
+fn a_reply_of_any_other_shape_is_no_certificate() {
+    let (cert, private) = (cert_hex(), priv_hex());
+    let settled = |body: &str| match interpret_host_cert(Ok(reply(200, body)), Instant::now()) {
+        CertOutcome::Settled(cert) => cert,
+        _ => panic!("a whole answer settles the session"),
+    };
+    for (what, body) in [
+        ("short certificate", cert_json(&cert[..182], &private)),
+        (
+            "long certificate",
+            cert_json(&format!("{cert}00"), &private),
+        ),
+        ("short key", cert_json(&cert, &private[..38])),
+        ("long key", cert_json(&cert, &format!("{private}00"))),
+        (
+            "type byte",
+            cert_json(&format!("11{}", &cert[2..]), &private),
+        ),
+        (
+            "bad hex",
+            cert_json(&format!("{}zz", &cert[..182]), &private),
+        ),
+        (
+            "bad key hex",
+            cert_json(&cert, &format!("{}zz", &private[..38])),
+        ),
+        ("0x prefix", cert_json(&format!("0x{cert}"), &private)),
+        (
+            "0x in the length",
+            cert_json(&format!("0x{}", &cert[..182]), &private),
+        ),
+        ("no key", format!(r#"{{"cert":"{cert}"}}"#)),
+        ("no certificate", format!(r#"{{"priv":"{private}"}}"#)),
+        ("null", format!(r#"{{"cert":null,"priv":"{private}"}}"#)),
+        ("an array", format!(r#"["{cert}","{private}"]"#)),
+        ("not JSON", "<html>gateway</html>".to_string()),
+        ("cut JSON", cert_json(&cert, &private).replace('}', "")),
+        ("empty", String::new()),
+    ] {
+        assert!(settled(&body).is_none(), "{what}");
+    }
+    let extra = format!(r#"{{"v":2,"cert":"{cert}","priv":"{private}","x":{{"y":[1]}}}}"#);
+    assert!(settled(&extra).is_some(), "unknown fields are ignored");
+
+    // At the size cap it still counts; one byte more does not.
+    let good = cert_json(&cert, &private);
+    let padded = |len: usize| format!("{good}{}", " ".repeat(len - good.len()));
+    assert!(settled(&padded(MAX_HOST_CERT_BYTES)).is_some());
+    assert!(settled(&padded(MAX_HOST_CERT_BYTES + 1)).is_none());
+}
+
+#[test]
+fn an_unreadable_reply_is_not_asked_for_again() {
+    let bad = (200, cert_json(&cert_hex(), "5e"));
+    let (addr, seen) = cert_service(Duration::ZERO, vec![bad, good_reply()]);
+    let src = cert_source("hc-bad.test", T_IDLE, move || Ok(vec![addr]));
+    for _ in 0..2 {
+        assert!(scan_cert(&src).is_none());
+    }
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn two_scans_at_once_make_one_request() {
+    let (addr, seen) = cert_service(Duration::from_millis(300), vec![good_reply()]);
+    let scans: Vec<_> = (0..4)
+        .map(|_| {
+            let src = cert_source("hc-pair.test", T_CERT_IDLE, move || Ok(vec![addr]));
+            std::thread::spawn(move || scan_cert(&src).is_some())
+        })
+        .collect();
+    for scan in scans {
+        assert!(scan.join().expect("scan"), "each gets the certificate");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_pending_stop_asks_for_no_host_cert() {
+    let (addr, seen) = cert_service(Duration::ZERO, vec![good_reply()]);
+    let src = cert_source("hc-stopped.test", T_IDLE, move || Ok(vec![addr]));
+    let halt = Halt::new();
+    halt.cancel();
+    assert!(matches!(
+        src.host_certs_with_halt(None, Some(&halt)),
+        Err(Error::Halted)
+    ));
+    assert_eq!(seen.lock().unwrap().len(), 0);
+    assert!(scan_cert(&src).is_some(), "a Stop is not an answer");
+}
+
+// The request is out when the Stop comes: the caller leaves at once, and the answer it paid
+// for is there for the next scan.
+#[test]
+fn a_stop_while_waiting_keeps_the_late_answer() {
+    let (addr, seen) = cert_service(Duration::from_secs(1), vec![good_reply()]);
+    let src = cert_source("hc-late.test", T_CERT_IDLE, move || Ok(vec![addr]));
+    let halt = Halt::new();
+    let canceller = {
+        let (halt, seen) = (halt.clone(), seen.clone());
+        std::thread::spawn(move || {
+            let sent = eventually(Duration::from_secs(10), || seen.lock().unwrap().len() == 1);
+            halt.cancel();
+            sent
+        })
+    };
+    let out = src.host_certs_with_halt(None, Some(&halt));
+    assert!(matches!(out, Err(Error::Halted)));
+    assert!(canceller.join().expect("canceller"), "the request was sent");
+    assert!(scan_cert(&src).is_some());
+    assert_eq!(seen.lock().unwrap().len(), 1, "no second request");
+}
+
+#[test]
+fn a_caller_at_its_time_limit_goes_on_and_the_answer_is_kept() {
+    let (addr, seen) = cert_service(Duration::from_secs(2), vec![good_reply()]);
+    let src = cert_source("hc-limit.test", T_CERT_IDLE, move || Ok(vec![addr]));
+    let early = src.host_cert_within(&Halt::new(), Duration::from_millis(500));
+    assert!(matches!(early, Ok(None)), "no certificate, and no error");
+    assert!(scan_cert(&src).is_some());
+    assert_eq!(seen.lock().unwrap().len(), 1, "no second request");
+}
+
+// A lookup held open by the returned sender, and how many were started.
+fn held_lookup(addr: SocketAddr, host: &str) -> (Arc<OnlineSource>, mpsc::Sender<()>) {
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let src = cert_source(host, T_CERT_IDLE, move || {
+        let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        Ok(vec![addr])
+    });
+    (Arc::new(src), release)
+}
+
+fn spawn_scan(
+    src: &Arc<OnlineSource>,
+    halt: &Halt,
+) -> std::thread::JoinHandle<Result<Option<HostCert>, Error>> {
+    let (src, halt) = (src.clone(), halt.clone());
+    std::thread::spawn(move || src.host_cert_within(&halt, HOST_CERT_WAIT))
+}
+
+#[test]
+fn a_stop_during_the_lookup_sends_no_host_cert_request() {
+    let (addr, seen) = cert_service(Duration::ZERO, vec![good_reply()]);
+    let (src, release) = held_lookup(addr, "hc-lookup.test");
+    let halt = Halt::new();
+    let scan = spawn_scan(&src, &halt);
+    assert!(eventually(Duration::from_secs(10), || cert_waiters(&src) == 1));
+    halt.cancel();
+    assert!(matches!(scan.join().expect("scan"), Err(Error::Halted)));
+    release.send(()).unwrap();
+    assert!(eventually(Duration::from_secs(10), || {
+        query_slots_in_flight("hc-lookup.test") == 0
+    }));
+    assert_eq!(seen.lock().unwrap().len(), 0, "nobody waited for it");
+
+    // It did not count: the next scan asks.
+    release.send(()).unwrap();
+    assert!(scan_cert(&src).is_some());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+// Each caller waits under its own Stop: the one that started the request leaves, the other
+// still gets the answer.
+#[test]
+fn a_stop_of_one_scan_does_not_stop_the_other() {
+    let (addr, seen) = cert_service(Duration::ZERO, vec![good_reply()]);
+    let (src, release) = held_lookup(addr, "hc-two-stops.test");
+    let (first_halt, second_halt) = (Halt::new(), Halt::new());
+    let first = spawn_scan(&src, &first_halt);
+    assert!(eventually(Duration::from_secs(10), || cert_waiters(&src) == 1));
+    let second = spawn_scan(&src, &second_halt);
+    assert!(eventually(Duration::from_secs(10), || cert_waiters(&src) == 2));
+    first_halt.cancel();
+    assert!(matches!(first.join().expect("first"), Err(Error::Halted)));
+    release.send(()).unwrap();
+    let cert = second.join().expect("second").expect("never fatal");
+    assert!(cert.is_some());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+// A request whose worker never ran: a caller that waited for it asks for itself.
+#[test]
+fn a_request_that_was_never_made_passes_to_a_waiter() {
+    let (addr, seen) = cert_service(Duration::ZERO, vec![good_reply()]);
+    let src = cert_source("hc-never-ran.test", T_IDLE, move || Ok(vec![addr]));
+    let src = Arc::new(src);
+    let CertTurn::Wait(_, Some(request)) = cert_turn(&cert_key(&src), src.utc_day) else {
+        panic!("the first caller makes the request");
+    };
+    let waiter = spawn_scan(&src, &Halt::new());
+    assert!(eventually(Duration::from_secs(10), || cert_waiters(&src) == 1));
+    drop(request);
+    let cert = waiter.join().expect("waiter").expect("never fatal");
+    assert!(cert.is_some());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_worker_that_panics_leaves_nobody_waiting() {
+    let host = "hc-panic.test";
+    let (addr, seen) = cert_service(Duration::ZERO, vec![good_reply()]);
+    let lookups = AtomicUsize::new(0);
+    let src = cert_source(host, T_IDLE, move || {
+        assert!(lookups.fetch_add(1, Ordering::SeqCst) > 0, "first lookup");
+        Ok(vec![addr])
+    });
+    let t0 = Instant::now();
+    assert!(scan_cert(&src).is_none());
+    assert!(t0.elapsed() < HOST_CERT_WAIT, "not held to the limit");
+    assert!(scan_cert(&src).is_some(), "the next scan asks again");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(eventually(Duration::from_secs(5), || {
+        query_slots_in_flight(host) == 0
+    }));
+}
+
+// After the request was sent, a panic counts as one without an answer: two at most.
+#[test]
+fn a_panic_after_sending_counts_as_a_request() {
+    let src = cert_source("hc-panic-sent.test", T_IDLE, || Ok(Vec::new()));
+    let key = cert_key(&src);
+    for _ in 0..2 {
+        let CertTurn::Wait(flight, Some(mut request)) = cert_turn(&key, src.utc_day) else {
+            panic!("this caller makes the request");
+        };
+        let _waiter = CertWaiter::on(&flight);
+        assert!(request.may_send());
+        // What unwinding does.
+        drop(request);
+        assert!(matches!(
+            flight.outcome.get(),
+            Some(CertOutcome::Unanswered)
+        ));
+    }
+    assert!(matches!(
+        cert_turn(&key, src.utc_day),
+        CertTurn::Known(None)
+    ));
+}
+
+#[test]
+fn with_every_worker_slot_taken_the_scan_goes_on_without_a_request() {
+    let host = "hc-slots.test";
+    let (addr, seen) = cert_service(Duration::ZERO, vec![good_reply()]);
+    let src = cert_source(host, T_IDLE, move || Ok(vec![addr]));
+    let slots: Vec<_> = (0..MAX_QUERY_WORKERS_PER_HOST)
+        .map(|_| try_query_slot(host).expect("a free slot"))
+        .collect();
+    assert!(try_query_slot(host).is_none());
+    let out = src.host_cert_within(&Halt::new(), Duration::from_millis(100));
+    assert!(matches!(out, Ok(None)));
+    assert_eq!(seen.lock().unwrap().len(), 0);
+    drop(slots);
+    assert!(scan_cert(&src).is_some());
+}
+
+#[test]
+fn only_a_decode_url_has_a_host_cert_url_beside_it() {
+    for (decode, want) in [
+        ("https://k.test/decode", Some("https://k.test/hostcert")),
+        (
+            "https://k.test:8443/prefix/decode",
+            Some("https://k.test:8443/prefix/hostcert"),
+        ),
+        ("https://decode/decode", Some("https://decode/hostcert")),
+        ("https://decode", None),
+        ("https:///decode", None),
+        ("https://k.test", None),
+        ("https://k.test/", None),
+        ("https://k.test/keys", None),
+        ("https://k.test/decode/", None),
+        ("https://k.test/decode/v2", None),
+        ("https://k.test/predecode", None),
+        ("https://k.test/keys?next=/decode", None),
+        ("https://k.test/keys#/decode", None),
+        ("", None),
+    ] {
+        assert_eq!(host_cert_url(decode).as_deref(), want, "{decode}");
+    }
+}
+
+// This request says nothing about a disc's key, so the last lookup's verdict stays as it was.
+#[test]
+fn a_host_cert_request_leaves_the_decode_verdict_alone() {
+    for (host, reply) in [
+        ("hc-verdict-ok.test", good_reply()),
+        ("hc-verdict-500.test", bare(500)),
+        ("hc-verdict-none.test", bare(0)),
+    ] {
+        let (addr, _seen) = cert_service(Duration::ZERO, vec![reply]);
+        let src = cert_source(host, T_IDLE, move || Ok(vec![addr]));
+        for transport in [true, false] {
+            let verdict = Some(DecodeReachability::Status(422));
+            set_last_decode_reachability(verdict);
+            src.last_failure_transport
+                .store(transport, Ordering::Relaxed);
+            let _ = scan_cert(&src);
+            assert_eq!(take_last_decode_reachability(), verdict, "{host}");
+            assert_eq!(src.last_failure_was_transport(), transport, "{host}");
+        }
+    }
+}
+
+// The worker's part runs on this thread, where the subscriber is.
+#[test]
+fn the_log_holds_no_certificate_key_or_token() {
+    let (cert, private) = (cert_hex(), priv_hex());
+    let replies = vec![
+        good_reply(),
+        (200, cert_json(&format!("{cert}00"), &private)),
+        (200, format!("{cert} {private}")),
+        (404, cert_json(&cert, &private)),
+        (500, cert_json(&cert, &private)),
+        good_reply(),
+    ];
+    let requests = replies.len();
+    let (addr, seen) = cert_service(Duration::ZERO, replies);
+    let src = cert_source("hc-log.test", T_IDLE, move || Ok(vec![addr]));
+    let endpoint = src.host_cert_endpoint().expect("a /decode URL");
+    let refused: SocketAddr = ([127, 0, 0, 1], 1).into();
+    let down = cert_source("hc-log-down.test", T_IDLE, move || Ok(vec![refused]));
+    let down = down.host_cert_endpoint().expect("a /decode URL");
+    let log = Arc::new(Mutex::new(String::new()));
+    // As in `key_request_log`: a second live dispatcher keeps the callsites enabled.
+    let _other = tracing::Dispatch::new(LogCapture(Arc::default()));
+    tracing::subscriber::with_default(LogCapture(log.clone()), || {
+        for _ in 1..requests {
+            fetch_host_cert(&endpoint, || true);
+        }
+        fetch_host_cert(&down, || true);
+        // The caller's own lines, with the certificate coming back through the store.
+        assert!(scan_cert(&src).is_some());
+    });
+    assert_eq!(seen.lock().unwrap().len(), requests);
+    let log = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(log.contains("certificate received"), "nothing was captured");
+    assert!(log.contains("http_status=404"));
+    // As text, as hex, and as the numbers a debug-printed array shows.
+    for secret in ["c7c7", "5e5e", "s3cr3t", "199, 199", "94, 94"] {
+        assert!(!log.contains(secret), "the log holds secret material");
     }
 }

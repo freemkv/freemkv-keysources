@@ -2,6 +2,10 @@
 
 ## [1.8.16] — UNRELEASED
 
+### Added
+
+- **The online key service can supply the host certificate a stock drive needs to give its Volume ID.** `OnlineSource` asks `/hostcert` beside the configured `/decode` URL, with the same token and nothing about the disc or drive. The answer is kept in memory only and shared by all drives until 00:00 UTC, so a running program makes one request a day, or two when the first got no answer. Without an answer the scan goes on after 15 seconds at most; a Stop ends the wait at once.
+
 ### Fixed
 
 - With several sources (`MultiSource`), one that cannot give its host certificates no longer hides those of the others.

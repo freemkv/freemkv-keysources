@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use crate::uks_from_vuk;
 use base64::Engine;
-use libfreemkv::aacs::types::UnitKey;
+use libfreemkv::aacs::types::{HostCert, UnitKey};
 use libfreemkv::halt::Liveness;
 use libfreemkv::keysource::{DecodeSampleSet, ResolveCtx};
 use libfreemkv::{Error, Halt, KeySource};
@@ -49,6 +49,10 @@ pub use libfreemkv::keysource::MIN_SAMPLE_UNITS;
 /// hundred bytes; bound the read so a malicious/compromised server can't drive
 /// the client to OOM with an unbounded body.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Hard cap on a host-certificate reply, which is about 250 bytes.
+const MAX_HOST_CERT_BYTES: usize = 4 * 1024;
+/// How long a scan waits for the service's host certificate before it goes on without one.
+const HOST_CERT_WAIT: Duration = Duration::from_secs(15);
 
 // Addresses no connection can reach (unspecified, multicast, broadcast, Class E); LAN,
 // loopback and link-local are valid home-network targets. One rule shared with libfreemkv.
@@ -684,21 +688,35 @@ impl Drop for QuerySlot {
     }
 }
 
+// A slot for `host`, or `None` while all of them are taken.
+fn try_query_slot(host: &str) -> Option<QuerySlot> {
+    let mut inflight = QUERY_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let n = inflight.entry(host.to_owned()).or_insert(0);
+    if *n >= MAX_QUERY_WORKERS_PER_HOST {
+        return None;
+    }
+    *n += 1;
+    Some(QuerySlot(host.to_owned()))
+}
+
 fn acquire_query_slot(host: &str, halt: &Halt) -> Result<QuerySlot, Error> {
     loop {
         if halt.is_cancelled() {
             return Err(Error::Halted);
         }
-        {
-            let mut inflight = QUERY_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-            let n = inflight.entry(host.to_owned()).or_insert(0);
-            if *n < MAX_QUERY_WORKERS_PER_HOST {
-                *n += 1;
-                return Ok(QuerySlot(host.to_owned()));
-            }
+        if let Some(slot) = try_query_slot(host) {
+            return Ok(slot);
         }
         std::thread::sleep(WORKER_POLL_SLICE);
     }
+}
+
+// The key a URL's worker slots are counted under. One with no parsable host still gets slots
+// (keyed by the URL); its worker then fails the address guard at once.
+fn slot_host(url: &str) -> String {
+    split_authority(url)
+        .map(|(host, _)| host)
+        .unwrap_or_else(|_| url.to_owned())
 }
 
 // Queries holding a worker slot for `host` right now.
@@ -804,6 +822,8 @@ pub struct OnlineSource {
     last_failure_transport: AtomicBool,
     /// Set once the connection test has followed a 404 to a key request.
     token_checked: Arc<AtomicBool>,
+    /// The UTC day, which ends a host-certificate session; the tests move it.
+    utc_day: fn() -> u64,
     #[cfg(test)]
     test_net: Option<TestNet>,
 }
@@ -852,6 +872,7 @@ impl OnlineSource {
             agent: Arc::new(Mutex::new(None)),
             last_failure_transport: AtomicBool::new(false),
             token_checked: Arc::default(),
+            utc_day: today_utc,
             #[cfg(test)]
             test_net: None,
         }
@@ -860,6 +881,17 @@ impl OnlineSource {
     #[cfg(test)]
     fn agent_for(&self, pinned: Vec<SocketAddr>) -> Arc<ureq::Agent> {
         pinned_agent(&self.agent, pinned)
+    }
+
+    // The configured service, as a worker needs it.
+    fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            url: self.base_url.clone(),
+            secret: self.secret.clone(),
+            agents: self.agent.clone(),
+            #[cfg(test)]
+            test_net: self.test_net.clone(),
+        }
     }
 
     // Refuses a URL or token no request can be made with, before anything is read or sent.
@@ -902,16 +934,12 @@ impl OnlineSource {
         );
         self.check_config()?;
         let job = PostJob {
-            url: self.base_url.clone(),
-            secret: self.secret.clone(),
+            endpoint: self.endpoint(),
             body: serde_json::json!({ "check": true }),
             title_keys: TitleKeysCtx(None),
-            agents: self.agent.clone(),
             halt: Halt::new(),
             progress: None,
             token_checked: self.token_checked.clone(),
-            #[cfg(test)]
-            test_net: self.test_net.clone(),
         };
         let answer = job
             .send()
@@ -1003,23 +1031,14 @@ impl OnlineSource {
         // Everything below touches the network, so it runs on a worker; the body and the
         // title keys (for a VUK reply) are read here, on the caller's thread.
         let job = PostJob {
-            url: self.base_url.clone(),
-            secret: self.secret.clone(),
+            endpoint: self.endpoint(),
             body,
             title_keys: TitleKeysCtx(ctx.enc_title_keys().ok().map(<[_]>::to_vec)),
-            agents: self.agent.clone(),
             halt: halt.clone(),
             progress: ctx.progress().cloned(),
             token_checked: self.token_checked.clone(),
-            #[cfg(test)]
-            test_net: self.test_net.clone(),
         };
-        // A URL with no parsable host still takes a slot (keyed by the URL); its worker then
-        // fails the address guard at once.
-        let host = split_authority(&self.base_url)
-            .map(|(host, _)| host)
-            .unwrap_or_else(|_| self.base_url.clone());
-        run_on_worker(&host, halt, move || job.run())
+        run_on_worker(&slot_host(&self.base_url), halt, move || job.run())
     }
 
     // KU-K1 (J15): classify the query just finished, from a PEEK (never a
@@ -1033,13 +1052,66 @@ impl OnlineSource {
     }
 }
 
-/// One key-service round-trip, owned so it can run on a worker thread.
-struct PostJob {
+/// Where a request goes and with what token, for a GET and a POST alike.
+#[derive(Clone)]
+struct Endpoint {
     url: String,
     secret: String,
+    agents: AgentCache,
+    #[cfg(test)]
+    test_net: Option<TestNet>,
+}
+
+impl Endpoint {
+    // Resolve + SSRF-guard the host just before the request and pin the validated addresses, so
+    // a DNS rebind after config time can't redirect it to an internal host. Also the URL to ask.
+    fn guarded_agent(&self) -> Result<(Arc<ureq::Agent>, String), GuardFail> {
+        #[cfg(test)]
+        let guarded = match &self.test_net {
+            Some(t) => (t.resolve)(),
+            None => resolve_and_guard(&self.url),
+        };
+        #[cfg(not(test))]
+        let guarded = {
+            let t0 = Instant::now();
+            let g = resolve_and_guard(&self.url);
+            // Count and kind only: the addresses themselves are never logged.
+            tracing::info!(
+                target: "freemkv::keysource",
+                phase = "keyserver_dns",
+                ok = g.is_ok(),
+                addrs = g.as_ref().map(|a| a.len()).unwrap_or(0),
+                kinds = %g.as_ref().map(|a| address_kinds(a)).unwrap_or_default(),
+                ipv6 = g.as_ref().map_or(0, |a| a.iter().filter(|a| a.is_ipv6()).count()),
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                "key-service host lookup finished"
+            );
+            g
+        };
+        // The reason's text names the address, so it goes no further.
+        let pinned = guarded.map_err(|(fail, _)| fail)?;
+        #[cfg(test)]
+        if let Some(t) = &self.test_net {
+            let agent = Arc::new(hardened_agent_with(pinned, t.idle));
+            return Ok((agent, t.post_url.clone()));
+        }
+        Ok((pinned_agent(&self.agents, pinned), self.url.clone()))
+    }
+
+    // `request` with the token, when there is one.
+    fn authorised<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        match bearer_header(&self.secret) {
+            Some(value) => request.header("Authorization", &value),
+            None => request,
+        }
+    }
+}
+
+/// One key-service round-trip, owned so it can run on a worker thread.
+struct PostJob {
+    endpoint: Endpoint,
     body: serde_json::Value,
     title_keys: TitleKeysCtx,
-    agents: AgentCache,
     /// The caller's Stop, re-checked after the lookup, before anything is sent.
     halt: Halt,
     /// §2.7, T29: bumped on every body byte moved and at answer; held `busy()`
@@ -1047,8 +1119,6 @@ struct PostJob {
     progress: Option<Liveness>,
     /// The source's `token_checked`.
     token_checked: Arc<AtomicBool>,
-    #[cfg(test)]
-    test_net: Option<TestNet>,
 }
 
 impl PostJob {
@@ -1105,7 +1175,7 @@ impl PostJob {
                 target: "freemkv::keysource",
                 phase = "keyserver_post",
                 error_code = e.code(),
-                has_token = !self.secret.is_empty(),
+                has_token = !self.endpoint.secret.is_empty(),
                 "the key service rejected the token, so a missing, wrong or expired token is \
                  the likely reason it gave no key; the answer stays \"no key\""
             ),
@@ -1121,34 +1191,10 @@ impl PostJob {
     // The round-trip and how long it took; `Err` when nothing was sent. The caller has passed
     // `OnlineSource::check_config`.
     fn send(&self) -> Result<(Sent, u64), Error> {
-        #[cfg(test)]
-        let guarded = match &self.test_net {
-            Some(t) => (t.resolve)(),
-            None => resolve_and_guard(&self.url),
-        };
-        #[cfg(not(test))]
-        let guarded = {
-            let t0 = std::time::Instant::now();
-            let g = resolve_and_guard(&self.url);
-            // Count and kind only: the addresses themselves are never logged.
-            tracing::info!(
-                target: "freemkv::keysource",
-                phase = "keyserver_dns",
-                ok = g.is_ok(),
-                addrs = g.as_ref().map(|a| a.len()).unwrap_or(0),
-                kinds = %g.as_ref().map(|a| address_kinds(a)).unwrap_or_default(),
-                ipv6 = g.as_ref().map_or(0, |a| a.iter().filter(|a| a.is_ipv6()).count()),
-                elapsed_ms = t0.elapsed().as_millis() as u64,
-                "key-service host lookup finished"
-            );
-            g
-        };
-        // Resolve + SSRF-guard the host just before the POST and pin the validated addresses,
-        // so a DNS rebind after config time can't redirect the request to an internal host.
-        let pinned = match guarded {
-            Ok(addrs) => addrs,
+        let (agent, url) = match self.endpoint.guarded_agent() {
+            Ok(ready) => ready,
             // Did-not-RESOLVE is the service unreachable, not a bad URL.
-            Err((GuardFail::Unreachable, _)) => {
+            Err(GuardFail::Unreachable) => {
                 // Never answered, so a transport-class outcome, like a refused connection.
                 record_decode_reachability(DecodeReachability::Transport);
                 tracing::warn!(
@@ -1160,7 +1206,7 @@ impl PostJob {
                 );
                 return Err(Error::KeyServiceHostNotFound);
             }
-            Err((GuardFail::Config, _)) => {
+            Err(GuardFail::Config) => {
                 // Log THAT the URL was rejected, never WHY (the message names the address).
                 // `error!` + `Err`, not `Ok(empty)`
                 tracing::error!(
@@ -1173,20 +1219,7 @@ impl PostJob {
                 return Err(Error::KeyServiceUrlInvalid);
             }
         };
-        #[cfg(test)]
-        let (agent, url) = match &self.test_net {
-            Some(t) => (
-                Arc::new(hardened_agent_with(pinned, t.idle)),
-                t.post_url.clone(),
-            ),
-            None => (pinned_agent(&self.agents, pinned), self.url.clone()),
-        };
-        #[cfg(not(test))]
-        let (agent, url) = (pinned_agent(&self.agents, pinned), self.url.clone());
-        let mut req = agent.post(&url);
-        if let Some(value) = bearer_header(&self.secret) {
-            req = req.header("Authorization", &value);
-        }
+        let req = self.endpoint.authorised(agent.post(&url));
         // A caller stopped during the lookup has gone: never connect or send the key material
         // and token, so a reopen's query is the only one the service ever sees.
         if self.halt.is_cancelled() {
@@ -1216,7 +1249,7 @@ impl PostJob {
     }
 }
 
-/// What the HTTP client made of one POST.
+/// What the HTTP client made of one request.
 type Sent = Result<ureq::http::Response<ureq::Body>, ureq::Error>;
 
 /// What a key service said to [`OnlineSource::test_connection`].
@@ -1625,6 +1658,395 @@ fn interpret_reply(
     Ok(Vec::new())
 }
 
+// Days since 1970-01-01 UTC.
+fn today_utc() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400)
+}
+
+// The `/hostcert` URL beside a configured `/decode` one, keeping a reverse proxy's prefix.
+// `None` for any other path: the token is never sent to a guessed one.
+fn host_cert_url(decode_url: &str) -> Option<String> {
+    if decode_url.contains(['?', '#']) {
+        return None;
+    }
+    let base = decode_url.strip_suffix("/decode")?;
+    // What is left still has a host: in `https://decode` the word is the host itself.
+    let (_, authority) = base.split_once("://")?;
+    (!authority.is_empty()).then(|| format!("{base}/hostcert"))
+}
+
+/// The `/hostcert` URL and the token: what one session's answer belongs to.
+type CertKey = (String, String);
+
+/// This process's host-certificate answers, in memory only. Each call costs quota, so every
+/// drive and scan shares them.
+static HOST_CERTS: Mutex<BTreeMap<CertKey, CertSession>> = Mutex::new(BTreeMap::new());
+
+/// What is known of one service and token on one UTC day.
+struct CertSession {
+    day: u64,
+    /// A request got no answer, so the next one is the last.
+    unanswered: bool,
+    state: CertState,
+}
+
+enum CertState {
+    /// The next scan that needs a certificate asks for it.
+    Idle,
+    InFlight(Arc<CertFlight>),
+    /// Settled for the rest of the session: a certificate, or that there is none.
+    Settled(Option<HostCert>),
+}
+
+/// One request for a certificate, shared by every caller that waits for it.
+#[derive(Default)]
+struct CertFlight {
+    /// Callers waiting now: a request nobody waits for any more is not sent.
+    waiting: AtomicUsize,
+    outcome: OnceLock<CertOutcome>,
+}
+
+/// How a request for a certificate ended.
+#[derive(Clone)]
+enum CertOutcome {
+    /// Nothing was sent, so it does not count as a request.
+    NotSent,
+    /// No answer, or a fault of the service's own: one more try in this session.
+    Unanswered,
+    /// The session's answer.
+    Settled(Option<HostCert>),
+}
+
+/// Counts its caller in [`CertFlight::waiting`] until dropped.
+struct CertWaiter<'a>(&'a CertFlight);
+
+impl<'a> CertWaiter<'a> {
+    fn on(flight: &'a CertFlight) -> Self {
+        flight.waiting.fetch_add(1, Ordering::SeqCst);
+        Self(flight)
+    }
+}
+
+impl Drop for CertWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The duty to make one request. Dropping it stores the outcome and wakes the waiters, also
+/// when its worker never started or panicked.
+struct CertRequest {
+    key: CertKey,
+    flight: Arc<CertFlight>,
+    utc_day: fn() -> u64,
+    outcome: CertOutcome,
+}
+
+impl CertRequest {
+    fn run(mut self, endpoint: &Endpoint) {
+        self.outcome = fetch_host_cert(endpoint, || self.may_send());
+    }
+
+    // Whether anyone still waits. From here on the request counts, even if the worker panics.
+    fn may_send(&mut self) -> bool {
+        if self.flight.waiting.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        self.outcome = CertOutcome::Unanswered;
+        true
+    }
+}
+
+impl Drop for CertRequest {
+    fn drop(&mut self) {
+        let outcome = std::mem::replace(&mut self.outcome, CertOutcome::NotSent);
+        let mut sessions = HOST_CERTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = sessions.get_mut(&self.key) {
+            session.state = match &outcome {
+                CertOutcome::NotSent => CertState::Idle,
+                CertOutcome::Unanswered if !session.unanswered => CertState::Idle,
+                CertOutcome::Unanswered => CertState::Settled(None),
+                CertOutcome::Settled(cert) => CertState::Settled(cert.clone()),
+            };
+            // The day of the answer, not of the question: a 429 just after midnight is
+            // about the new day's quota.
+            if !matches!(outcome, CertOutcome::NotSent) {
+                session.day = (self.utc_day)();
+                session.unanswered = matches!(outcome, CertOutcome::Unanswered);
+            }
+        }
+        // After the state, so a waiter that asks again never finds this request.
+        let _ = self.flight.outcome.set(outcome);
+    }
+}
+
+/// What a caller that needs a certificate does next.
+enum CertTurn {
+    /// The session's answer is known.
+    Known(Option<HostCert>),
+    /// Wait for this request; with a [`CertRequest`], make it first.
+    Wait(Arc<CertFlight>, Option<CertRequest>),
+}
+
+fn cert_turn(key: &CertKey, utc_day: fn() -> u64) -> CertTurn {
+    let today = utc_day();
+    let new_session = || CertSession {
+        day: today,
+        unanswered: false,
+        state: CertState::Idle,
+    };
+    let mut sessions = HOST_CERTS.lock().unwrap_or_else(|e| e.into_inner());
+    let session = sessions.entry(key.clone()).or_insert_with(new_session);
+    if session.day != today && !matches!(session.state, CertState::InFlight(_)) {
+        *session = new_session();
+    }
+    match &session.state {
+        CertState::Settled(cert) => return CertTurn::Known(cert.clone()),
+        CertState::InFlight(flight) => return CertTurn::Wait(flight.clone(), None),
+        CertState::Idle => {}
+    }
+    let flight = Arc::new(CertFlight::default());
+    session.state = CertState::InFlight(flight.clone());
+    let request = CertRequest {
+        key: key.clone(),
+        flight: flight.clone(),
+        utc_day,
+        outcome: CertOutcome::NotSent,
+    };
+    CertTurn::Wait(flight, Some(request))
+}
+
+// Hands `request` to a worker in one of the host's slots. `false` when that was not possible
+// before `deadline`; the request is then not made.
+fn start_cert_request(
+    request: CertRequest,
+    endpoint: Endpoint,
+    halt: &Halt,
+    deadline: Instant,
+) -> Result<bool, Error> {
+    let host = slot_host(&endpoint.url);
+    let slot = loop {
+        halt.check()?;
+        if let Some(slot) = try_query_slot(&host) {
+            break slot;
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(WORKER_POLL_SLICE);
+    };
+    let spawned = std::thread::Builder::new()
+        .name("keysource-cert".into())
+        .spawn(move || {
+            // Held until the worker ends on its own, even after every caller has gone.
+            let _slot = slot;
+            request.run(&endpoint);
+        });
+    Ok(spawned.is_ok())
+}
+
+// Asks `endpoint` for a certificate, on the worker. `may_send` is asked once, after the host
+// lookup and right before the connection. SECURITY: never log the reply or the token.
+fn fetch_host_cert(endpoint: &Endpoint, may_send: impl FnOnce() -> bool) -> CertOutcome {
+    let started = Instant::now();
+    let Ok((agent, url)) = endpoint.guarded_agent() else {
+        tracing::warn!(
+            target: "freemkv::keysource",
+            phase = "keyserver_hostcert",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "the key service's host has no usable address; no host certificate from online"
+        );
+        return CertOutcome::Unanswered;
+    };
+    let request = endpoint.authorised(agent.get(&url));
+    if !may_send() {
+        return CertOutcome::NotSent;
+    }
+    on_wire(|w| {
+        *w = Wire {
+            started: Some(started),
+            ..Wire::default()
+        };
+    });
+    interpret_host_cert(request.call(), started)
+}
+
+// What the service's answer means for the session.
+fn interpret_host_cert(sent: Sent, started: Instant) -> CertOutcome {
+    let mut resp = match sent {
+        Ok(r) if r.status() == 200 => r,
+        Ok(r) => return no_host_cert(r.status().as_u16(), started),
+        Err(ureq::Error::StatusCode(code)) => return no_host_cert(code, started),
+        Err(e) => return host_cert_failure(&e, started),
+    };
+    let mut body = Vec::new();
+    let read = resp
+        .body_mut()
+        .as_reader()
+        .take(MAX_HOST_CERT_BYTES as u64 + 1)
+        .read_to_end(&mut body);
+    if let Err(e) = read {
+        return host_cert_failure(&ureq::Error::from(e), started);
+    }
+    let cert = if body.len() <= MAX_HOST_CERT_BYTES {
+        parse_host_cert(&body)
+    } else {
+        None
+    };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if cert.is_some() {
+        tracing::info!(
+            target: "freemkv::keysource",
+            phase = "keyserver_hostcert",
+            http_status = 200,
+            elapsed_ms,
+            "certificate received"
+        );
+    } else {
+        tracing::warn!(
+            target: "freemkv::keysource",
+            phase = "keyserver_hostcert",
+            http_status = 200,
+            elapsed_ms,
+            "the key service's answer holds no readable host certificate"
+        );
+    }
+    CertOutcome::Settled(cert)
+}
+
+// An HTTP status other than 200. Only a fault of the service's own is worth another request
+// in this session, and a 503 says not before the next one.
+fn no_host_cert(status: u16, started: Instant) -> CertOutcome {
+    tracing::info!(
+        target: "freemkv::keysource",
+        phase = "keyserver_hostcert",
+        http_status = status,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "the key service gave no host certificate"
+    );
+    match status {
+        500..=502 | 504..=599 => CertOutcome::Unanswered,
+        _ => CertOutcome::Settled(None),
+    }
+}
+
+// A request without a whole answer. One that came but cannot be read is an answer all the same.
+fn host_cert_failure(e: &ureq::Error, started: Instant) -> CertOutcome {
+    let err = classify_send_error(e, on_wire(|_| ()));
+    tracing::warn!(
+        target: "freemkv::keysource",
+        phase = "keyserver_hostcert",
+        error_code = err.code(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "the request for a host certificate failed"
+    );
+    match err {
+        Error::KeyServiceBadReply | Error::KeyServiceUrlInvalid => CertOutcome::Settled(None),
+        _ => CertOutcome::Unanswered,
+    }
+}
+
+// The certificate in a reply of the agreed shape; unknown fields are ignored.
+fn parse_host_cert(body: &[u8]) -> Option<HostCert> {
+    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let certificate = hex_field::<92>(&json, "cert")?;
+    let private_key = hex_field::<20>(&json, "priv")?;
+    // The type byte of an AACS 1.0 host certificate.
+    (certificate[0] == 0x02).then(|| HostCert {
+        private_key,
+        certificate: certificate.to_vec(),
+        private_key_v2: None,
+        certificate_v2: None,
+    })
+}
+
+// `N` bytes from exactly `2 * N` hex digits. The length is checked first because the shared
+// parser also takes a `0x` prefix and white space.
+fn hex_field<const N: usize>(json: &serde_json::Value, name: &str) -> Option<[u8; N]> {
+    let hex = json.get(name)?.as_str()?;
+    if hex.len() != 2 * N {
+        return None;
+    }
+    libfreemkv::hex::parse_hex_fixed::<N>(hex)
+}
+
+impl OnlineSource {
+    // Where this source asks for a certificate; `None` when its URL is not a `/decode` one.
+    fn host_cert_endpoint(&self) -> Option<Endpoint> {
+        let mut endpoint = self.endpoint();
+        endpoint.url = host_cert_url(&self.base_url)?;
+        #[cfg(test)]
+        if let Some(net) = &mut endpoint.test_net {
+            net.post_url = host_cert_url(&net.post_url)?;
+        }
+        Some(endpoint)
+    }
+
+    // The session's certificate, asked for if need be, waiting `limit` at most. The worker
+    // stores the answer, so a caller that leaves early does not cause a second request.
+    fn host_cert_within(&self, halt: &Halt, limit: Duration) -> Result<Option<HostCert>, Error> {
+        if self.base_url.is_empty() || self.secret.is_empty() || self.check_config().is_err() {
+            return Ok(None);
+        }
+        let Some(endpoint) = self.host_cert_endpoint() else {
+            tracing::info!(
+                target: "freemkv::keysource",
+                phase = "keyserver_hostcert",
+                "the key-service URL does not end in /decode, so the service is not asked for \
+                 a host certificate"
+            );
+            return Ok(None);
+        };
+        let key = (endpoint.url.clone(), endpoint.secret.clone());
+        let deadline = Instant::now() + limit;
+        loop {
+            halt.check()?;
+            let (flight, request) = match cert_turn(&key, self.utc_day) {
+                CertTurn::Known(cert) => return Ok(cert),
+                CertTurn::Wait(flight, request) => (flight, request),
+            };
+            let _waiter = CertWaiter::on(&flight);
+            let asked_here = request.is_some();
+            if let Some(request) = request
+                && !start_cert_request(request, endpoint.clone(), halt, deadline)?
+            {
+                return Ok(None);
+            }
+            match wait_for_cert(&flight, halt, deadline)? {
+                Some(CertOutcome::Settled(cert)) => return Ok(cert),
+                // The caller it was made for had gone: this one asks for itself.
+                Some(CertOutcome::NotSent) if !asked_here => {}
+                _ => return Ok(None),
+            }
+        }
+    }
+}
+
+// The flight's outcome, or `None` once `deadline` has passed.
+fn wait_for_cert(
+    flight: &CertFlight,
+    halt: &Halt,
+    deadline: Instant,
+) -> Result<Option<CertOutcome>, Error> {
+    loop {
+        halt.check()?;
+        if let Some(outcome) = flight.outcome.get() {
+            return Ok(Some(outcome.clone()));
+        }
+        if Instant::now() >= deadline {
+            tracing::info!(
+                target: "freemkv::keysource",
+                phase = "keyserver_hostcert",
+                "no host certificate from the key service in time; going on without it"
+            );
+            return Ok(None);
+        }
+        std::thread::sleep(WORKER_POLL_SLICE);
+    }
+}
+
 // ST-K1b (stop-design-v5 §2.7): the KU ctx's own token, or an uncancellable
 // stand-in for a caller (autorip, a test) that built its ctx with none.
 fn ctx_halt(ctx: &dyn ResolveCtx) -> Halt {
@@ -1653,8 +2075,22 @@ impl KeySource for OnlineSource {
         "online"
     }
 
-    // host_certs: no-op default. No online cert fetch/endpoint today, so
-    // OEM certs fall back to another source (e.g. keydb); no network touched.
+    fn host_certs(&self, mkb: Option<u32>) -> Vec<HostCert> {
+        // With no token there is no Stop to report.
+        self.host_certs_with_halt(mkb, None).unwrap_or_default()
+    }
+
+    // The service's one certificate, asked for at most once per session. Only a Stop is an
+    // error, and a disc's key lookup learns nothing from it: no verdict is recorded.
+    fn host_certs_with_halt(
+        &self,
+        _mkb: Option<u32>,
+        halt: Option<&Halt>,
+    ) -> Result<Vec<HostCert>, Error> {
+        let halt = halt.cloned().unwrap_or_default();
+        let cert = self.host_cert_within(&halt, HOST_CERT_WAIT)?;
+        Ok(cert.into_iter().collect())
+    }
 
     // KU-K1 (J15): only a transport-class failure (no answer at all) is retried by `resolve`.
     fn last_failure_was_transport(&self) -> bool {
