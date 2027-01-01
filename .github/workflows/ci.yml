@@ -103,6 +103,7 @@ jobs:
       # fmt runs on the MSRV pin; clippy runs on stable so new-lint debt is a
       # blocking gate the pinned toolchain would hide. Stable is installed first
       # for clippy; the MSRV pin goes second so it stays fmt's default toolchain.
+      - uses: ./freemkv-keysources/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -132,6 +133,7 @@ jobs:
           checkout: libfreemkv freemkv-unlock
           patch: libfreemkv freemkv-unlock
           self: freemkv-keysources
+      - uses: ./freemkv-keysources/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
@@ -185,6 +187,7 @@ jobs:
           checkout: libfreemkv freemkv-unlock
           patch: libfreemkv freemkv-unlock
           self: freemkv-keysources
+      - uses: ./freemkv-keysources/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
