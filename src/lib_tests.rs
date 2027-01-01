@@ -309,3 +309,42 @@ fn multi_source_forwards_the_stop_to_every_host_cert_source() {
         Err(libfreemkv::Error::Halted)
     ));
 }
+
+// A source whose certificate read failed for a reason other than a Stop.
+struct FailingCerts;
+impl KeySource for FailingCerts {
+    fn get_unit_keys(&self, _ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, libfreemkv::Error> {
+        Ok(Vec::new())
+    }
+    fn host_certs_with_halt(
+        &self,
+        _mkb: Option<u32>,
+        _halt: Option<&libfreemkv::Halt>,
+    ) -> Result<Vec<HostCert>, libfreemkv::Error> {
+        Err(libfreemkv::Error::KeydbInvalid)
+    }
+}
+
+// One failing source used to hide the certificates of all the others.
+#[test]
+fn multi_source_skips_a_host_cert_source_that_fails() {
+    let union = MultiSource::new(vec![
+        boxed(vec![cert(0x01)]),
+        Box::new(FailingCerts),
+        boxed(vec![cert(0x02)]),
+    ]);
+    let markers: Vec<u8> = union
+        .host_certs_with_halt(None, None)
+        .unwrap()
+        .iter()
+        .map(|c| c.certificate[0])
+        .collect();
+    assert_eq!(markers, [0x01, 0x02]);
+
+    // A Stop after a failure still ends it.
+    let stopped = MultiSource::new(vec![Box::new(FailingCerts), Box::new(StoppedCerts)]);
+    assert!(matches!(
+        stopped.host_certs_with_halt(None, Some(&libfreemkv::Halt::new())),
+        Err(libfreemkv::Error::Halted)
+    ));
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.8.16] — UNRELEASED
+
+### Fixed
+
+- With several sources (`MultiSource`), one that cannot give its host certificates no longer hides those of the others.
+
 ## [1.8.15] — 2026-12-30
 
 ### Added
