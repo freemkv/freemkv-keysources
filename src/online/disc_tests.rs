@@ -121,7 +121,7 @@ fn the_client_sends_the_examples_and_reads_the_example_answers() {
         let src = source_at(host, addr);
         let keys = keys_of(&src, kind, &disc).expect("keys");
 
-        let sample_list = disc.samples(64).unwrap();
+        let sample_list = disc.samples(64);
         assert_eq!(sample_list.len(), MIN_SAMPLE_UNITS);
         for sample in &sample_list {
             let opened = |key: &[u8; 16]| {
