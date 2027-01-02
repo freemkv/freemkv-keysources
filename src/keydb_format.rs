@@ -7,7 +7,7 @@
 //! [`std::io::Result`], not this crate's error.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -585,11 +585,12 @@ fn scan_any(rest: &str) -> AnyRow {
     keys.media_key = keys.media_key.or(free.media_key);
     keys.vid = keys.vid.or(free.vid);
     keys.vuk = keys.vuk.or(free.vuk);
-    for key in free.unit_keys {
-        if !keys.unit_keys.contains(&key) {
-            keys.unit_keys.push(key);
-        }
-    }
+    let known: HashSet<_> = keys.unit_keys.iter().copied().collect();
+    let more = free
+        .unit_keys
+        .into_iter()
+        .filter(|key| !known.contains(key));
+    keys.unit_keys.extend(more);
     keys.title_keys = free.title_keys;
     AnyRow {
         title_ends_at_bar: !spaced && (keys.has_key() || free_damaged > 0),
@@ -791,10 +792,8 @@ impl KeyDb {
     ///
     /// A read failure (missing or unreadable file) surfaces as an [`std::io::Error`]; a file over
     /// the cap, or one that is not UTF-8 and has no row, as [`std::io::ErrorKind::InvalidData`].
-    /// A title or comment in another encoding loads with `U+FFFD` in it. Note that [`Self::parse`] itself
-    /// is lenient: a syntactically valid but key-less file parses to an empty
-    /// [`KeyDb`] rather than an error — callers needing a non-empty db must
-    /// check the parsed contents.
+    /// A title or comment in another encoding loads with `U+FFFD` in it. A valid file
+    /// without keys gives an empty [`KeyDb`], not an error.
     pub fn load(path: &Path) -> io::Result<Self> {
         let (db, stats) = Self::load_counted(File::open(path)?, path)?;
         stats.log();
@@ -840,7 +839,8 @@ impl KeyDb {
     /// keydb wire format lives in ONE place (parse + emit together). Emits, in a
     /// deterministic order: host certs, device keys, processing keys, then one
     /// line per disc entry (sorted by hash). `parse(to_keydb_cfg(kd))` reproduces
-    /// every field but [`DiscEntry::title_keys`]. Used by the key-import tool to export a complete keydb.cfg (keys + host certs + VIDs).
+    /// every field but [`DiscEntry::title_keys`]. Used by the key-import tool to export a complete
+    /// keydb.cfg (keys + host certs + VIDs).
     pub fn to_keydb_cfg(&self) -> String {
         let mut out = String::new();
         // Writing to a `String` cannot fail.
