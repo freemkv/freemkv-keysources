@@ -1009,8 +1009,7 @@ impl OnlineSource {
                 .map(|u| serde_json::Value::String(b64.encode(u)))
                 .collect(),
         );
-        // The disc's own title (UDF/ISO volume id), plain text. The key service
-        // catalogs it by disc_hash (its disc-titles.json) — independent of keydb.
+        // The disc's own title (UDF/ISO volume id), plain text.
         if let Some(label) = ctx.title().map(str::trim)
             && !label.is_empty()
         {

@@ -14,7 +14,8 @@ does all key derivation.
   caller in a process one cached index of the file.
 - `OnlineSource` queries a remote key service over HTTPS. When the service's URL
   ends in `/decode`, it also asks `/hostcert` beside it for a host certificate, at
-  most once per UTC day (once more when no answer came).
+  most once per UTC day (once more when no answer came). To run a service of your
+  own, see [PROTOCOL.md](PROTOCOL.md).
 - `MultiSource` tries several sources in order.
 - `keydb_format` exposes the `keydb.cfg` parser (`KeyDb`, `DiscEntry`).
 
