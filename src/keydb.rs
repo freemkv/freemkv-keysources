@@ -601,9 +601,9 @@ impl KeydbSource {
         )
     }
 
-    // De-conflated resolution (issue #46): the keys PLUS whether the disc matched and,
-    // on a keyless match, WHY nothing derived. Pure (no I/O): `entry` is the disc's
-    // already-looked-up row; the PK/DK pools are the keydb's global keys.
+    // The keys, whether the disc matched, and why none derived. Pure (no I/O): `entry` is the
+    // disc's row. Without one the PK/DK pools can still open the disc's MKB, which itself tells a
+    // right Media Key from a wrong one.
     fn resolve_entry(
         entry: Option<&DiscEntry>,
         entries_loaded: usize,
@@ -611,14 +611,9 @@ impl KeydbSource {
         device_keys: &[DeviceKey],
         ctx: &dyn ResolveCtx,
     ) -> UnitKeyResolution {
-        // Per-disc hit (most specific); the lookup normalized the hash form. Without a match
-        // there is no per-disc anchor, so the global PK/DK pools are never consulted.
-        let Some(entry) = entry else {
-            return UnitKeyResolution {
-                store_entries: Some(entries_loaded),
-                ..Default::default()
-            };
-        };
+        let matched = entry.is_some();
+        let unlisted = DiscEntry::default();
+        let entry = entry.unwrap_or(&unlisted);
 
         // UNION every source of terminal keys, then dedup — never first-hit, since a stored
         // `unit_keys` list can be PARTIAL while the VUK boils every declared unit.
@@ -630,24 +625,31 @@ impl KeydbSource {
             .map(|f| f.encrypted_keys.iter().map(|k| k.0).collect())
             .unwrap_or_default();
         let position = |num: u32| slots.iter().position(|s| *s == num);
-        let by_slot = entry
-            .unit_keys
-            .iter()
-            .all(|(num, _)| *num == 0 || position(*num).is_some());
+        // Title keys (`T`) are for an HD DVD only.
+        let title_keys: &[_] = if slots.is_empty() {
+            &[]
+        } else {
+            &entry.title_keys
+        };
 
         // 1. Terminal Unit Keys stored in the entry — directly usable, no
         //    derivation. BD/UHD: the keydb's CPS numbering (idx = num - 1).
-        for (num, key) in &entry.unit_keys {
-            // A valid CPS unit number is >= 1; num 0 would collide with unit 1
-            // at idx 0 (num - 1), so skip it rather than mis-map two units.
-            if *num == 0 {
-                continue;
+        for stored in [&entry.unit_keys[..], title_keys] {
+            let by_slot = stored
+                .iter()
+                .all(|(num, _)| *num == 0 || position(*num).is_some());
+            for (num, key) in stored {
+                // A valid CPS unit number is >= 1; num 0 would collide with unit 1
+                // at idx 0 (num - 1), so skip it rather than mis-map two units.
+                if *num == 0 {
+                    continue;
+                }
+                let idx = match position(*num) {
+                    Some(p) if by_slot => p as u32,
+                    _ => num - 1,
+                };
+                keys.push(UnitKey::new(idx, *key));
             }
-            let idx = match position(*num) {
-                Some(p) if by_slot => p as u32,
-                _ => num - 1,
-            };
-            keys.push(UnitKey::new(idx, *key));
         }
 
         // The disc's encrypted title keys (from Unit_Key_RO.inf). Empty when
@@ -701,13 +703,14 @@ impl KeydbSource {
         };
 
         // KU J23: `NoVid` stays beside partial keys (the VID would derive the rest).
-        let miss = miss.filter(|&m| keys.is_empty() || m == Miss::NoVid);
+        // So does it for a disc without a row; that nothing opens its MKB is no news.
+        let miss = miss.filter(|&m| m == Miss::NoVid || matched && keys.is_empty());
 
         UnitKeyResolution {
             keys,
-            matched: true,
+            matched,
             miss,
-            matched_entry: Some(shape),
+            matched_entry: matched.then_some(shape),
             store_entries: Some(entries_loaded),
         }
     }

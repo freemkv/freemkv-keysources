@@ -1,17 +1,13 @@
 use super::*;
-use crate::test_fixtures::{cert_fields, dk_fields, entry_fields, hc_row, hx, key};
+use crate::test_fixtures::{
+    cert_fields, dk_fields, entry_fields, hc_row, hx, key, one_row_in_many_forms,
+};
 
 fn bare(title: &str) -> DiscEntry {
     DiscEntry {
         disc_hash: Arc::from("0xaa"),
         title: title.into(),
-        media_key: None,
-        vid: None,
-        vuk: None,
-        unit_keys: Vec::new(),
-        mkb_version: None,
-        volume_size: None,
-        is_uhd: false,
+        ..Default::default()
     }
 }
 
@@ -141,6 +137,120 @@ fn a_malformed_key_value_in_a_disc_row_is_counted() {
     assert!(!stats.log());
 }
 
+// A keydb that libaacs reads gives the same keys here.
+#[test]
+fn a_disc_row_reads_the_same_in_every_form() {
+    let want = DiscEntry {
+        media_key: Some([0x11; 16]),
+        vid: Some([0x22; 16]),
+        vuk: Some([0x33; 16]),
+        unit_keys: vec![(1, [0x44; 16]), (2, [0x55; 16])],
+        mkb_version: Some(76),
+        is_uhd: true,
+        ..bare("Film")
+    };
+    for row in one_row_in_many_forms() {
+        let (db, stats) = KeyDb::parse_counted(&format!("{row}\n0xbb = Next\n"));
+        let got = db.find_disc("0xaa").expect(&row);
+        assert_eq!(entry_fields(got), entry_fields(&want), "{row}");
+        assert_eq!(stats, ParseStats::default(), "{row}");
+        assert_eq!(db.disc_entries.len(), 2, "{row}");
+    }
+}
+
+#[test]
+fn the_title_keys_of_an_hd_dvd_are_read_and_not_exported() {
+    let want = DiscEntry {
+        title_keys: vec![(1, [0x11; 16]), (3, [0x33; 16])],
+        vuk: Some([0x22; 16]),
+        ..bare("Film")
+    };
+    let (k1, k2, k3) = (key(0x11), key(0x22), key(0x33));
+    for row in [
+        format!("0xaa = Film | V | {k2} | T | 1-{k1} 3-{k3}"),
+        format!("0xaa=Film|t|1-{k1}|3-{k3}|v|{k2}"),
+    ] {
+        let db = KeyDb::parse(&row);
+        assert_eq!(entry_fields(&db.disc_entries["0xaa"]), entry_fields(&want));
+        assert_eq!(db.to_keydb_cfg(), format!("0xaa = Film | V | {k2}\n"));
+    }
+}
+
+// The rows of four pieces each: what the strict reading of ` | TAG | value` gives stays, title
+// and order too, and the tolerant one only adds to it.
+#[test]
+fn the_tolerant_forms_take_nothing_from_a_row_that_was_read_before() {
+    let (k1, k2) = (key(0x11), key(0x22));
+    let (u1, u2) = (format!(" 1-{k1}"), format!(" 2-{k2}"));
+    let pieces = [
+        " | ", "|", " ", " | M | ", " | V | ", "|i|", " | U | ", " | T | ", "M", "FILM", "zz",
+        ";c", &k1, &k2, &u1, &u2,
+    ];
+    for n in 0..pieces.len().pow(4) {
+        let picked = (0..4).map(|i| pieces[n / pieces.len().pow(i) % pieces.len()]);
+        let row = format!("0xaa = T{}", picked.collect::<String>());
+        let row = row.trim();
+        let rest = &row["0xaa = ".len()..];
+        let mut old = DiscEntry::default();
+        let old_damaged = scan_spaced(rest, |field| old.add(field));
+        let (title, _) = rest
+            .split_once(" | ")
+            .or_else(|| rest.split_once(';'))
+            .unwrap_or((rest, ""));
+
+        let (new, damaged) = KeyDb::disc_entry_counted(row).expect(row);
+        for (old, new) in [
+            (old.media_key, new.media_key),
+            (old.vid, new.vid),
+            (old.vuk, new.vuk),
+        ] {
+            assert!(old.is_none() || old == new, "{row}");
+        }
+        assert!(new.unit_keys.starts_with(&old.unit_keys), "{row}");
+        let was_read = old.has_key() || old_damaged > 0;
+        if was_read {
+            assert!(damaged <= old_damaged, "{row}");
+        }
+        if was_read || (!new.has_key() && damaged == 0) {
+            assert_eq!(new.title, title.trim(), "{row}");
+        }
+        assert_eq!(disc_row_damaged(row), damaged > 0, "{row}");
+    }
+}
+
+// A backslash joins a row with the next line, but not with the next row, and not in a comment.
+#[test]
+fn a_backslash_at_the_end_of_a_line_costs_no_row() {
+    let k = key(1);
+    let pk = format!("| PK | {k}");
+    for (text, titles, pks) in [
+        (format!("0xaa = A\\\n0xbb = B\n{pk}"), vec!["A\\", "B"], 1),
+        (
+            format!("0xaa = A\\\n{pk}\n0xbb = B\\"),
+            vec!["A\\", "B\\"],
+            1,
+        ),
+        (
+            format!("; note \\\n0xaa = A\n# note \\\n{pk}"),
+            vec!["A"],
+            1,
+        ),
+        (
+            format!("| PK | \\\n{k}\n0xaa = A \\\nand B"),
+            vec!["A  and B"],
+            1,
+        ),
+        (format!("0xaa = \\\n\\\nA\n{pk}\n"), vec!["A"], 1),
+    ] {
+        let (db, stats) = KeyDb::parse_counted(&text);
+        let mut got: Vec<&str> = db.disc_entries.values().map(|e| &*e.title).collect();
+        got.sort_unstable();
+        assert_eq!(got, titles, "{text}");
+        assert_eq!(db.processing_keys.len(), pks, "{text}");
+        assert_eq!(stats, ParseStats::default(), "{text}");
+    }
+}
+
 // Every way in which a row that a user can SEE in the file could silently fail to load.
 #[test]
 fn a_disc_row_is_found_however_the_file_and_the_query_write_it() {
@@ -233,6 +343,39 @@ fn device_and_processing_keys_load_by_the_shape_of_their_row() {
     assert_eq!(db.processing_keys, [[1u8; 16], [3; 16]]);
     assert_eq!(stats, ParseStats::default());
     assert!(rows.iter().all(|row| is_parseable_entry_line(row)));
+}
+
+#[test]
+fn global_rows_read_the_same_in_every_form() {
+    let half = hx(7, 8);
+    let fields = format!("DEVICE_KEY {} | DEVICE_NODE 0x0800", key(7));
+    let rest = "KEY_UV 0x00000400 | KEY_U_MASK_SHIFT 0x17";
+    let dk = format!("| DK | {fields} | {rest}");
+    for row in [
+        dk.to_lowercase(),
+        dk.replace(" | ", "|").replace("| DK", "|DK"),
+        dk.replace(&half, &format!("{half} ")),
+        format!("| DK | {} ; a | {rest} ; b", fields.replace(" |", " ; c |")),
+        dk.replace(" | ", " \\\n | "),
+    ] {
+        let (db, stats) = KeyDb::parse_counted(&row);
+        let got = dk_fields(&db.device_keys);
+        assert_eq!(got, [([7; 16], 0x0800, 0x400, 0x17)], "{row}");
+        assert_eq!(stats, ParseStats::default(), "{row}");
+    }
+    for row in [
+        format!("|pk|{}", key(7)),
+        format!("| PK | 0x{half} 0x{half} ; note"),
+        format!("| dk | device_key {} ; note", key(7)),
+    ] {
+        assert_eq!(KeyDb::parse(&row).processing_keys, [[7; 16]], "{row}");
+    }
+    let hosts = hc_row("HC", 7, "") + &hc_row("HC2", 8, "");
+    let want = cert_fields(&KeyDb::parse(&hosts).host_certs);
+    assert_eq!(want.len(), 1);
+    for text in [hosts.to_lowercase(), hosts.replace("| ", "|")] {
+        assert_eq!(cert_fields(&KeyDb::parse(&text).host_certs), want, "{text}");
+    }
 }
 
 #[test]
@@ -367,7 +510,8 @@ fn a_rejected_row_is_counted_by_its_kind_and_loads_nothing() {
         (host("HC2", 31, 132), hc2_rejected),
         ("0xdeadbeef and no equals sign here".into(), disc_rejected),
         ("0XAABBCC".into(), disc_rejected),
-        (format!("0xaa=TITLE|V|{k}"), disc_rejected),
+        ("0xaa=TITLE".into(), disc_rejected),
+        (format!("0xaa=TITLE|V|{k}0"), disc_rejected),
         // Exported, the first came back as another disc's row (found by fuzzing).
         ("0X =\t   =  =".into(), disc_rejected),
         ("0x = T".into(), disc_rejected),
@@ -470,6 +614,7 @@ fn debug_output_holds_no_key_bytes() {
         vid: Some([0x5A; 16]),
         vuk: Some([0x5A; 16]),
         unit_keys: vec![(1, [0x5A; 16])],
+        title_keys: vec![(1, [0x5A; 16])],
         ..bare("T")
     };
     let mut db = KeyDb::empty();
@@ -490,6 +635,7 @@ fn debug_output_holds_no_key_bytes() {
         (format!("{db:?}"), "processing_keys_len: 1"),
         (format!("{:?}", db.disc_entries), "0xaa"),
         (format!("{:?}", db.disc_entries), "unit_keys_len: 1"),
+        (format!("{:?}", db.disc_entries), "title_keys_len: 1"),
         (format!("{:?}", db.host_certs), "76"),
         (format!("{:?}", db.host_certs[0].cert), "<redacted>"),
         (format!("{:?}", db.device_keys), "DeviceKey"),

@@ -223,6 +223,24 @@ fn a_row_gives_the_union_of_its_unit_keys_vuk_and_media_key() {
             hd_dvd(),
             vec![stored, UnitKey::new(1, b)],
         ),
+        (
+            "the title keys of an HD DVD are numbered by slot too",
+            DiscEntry {
+                title_keys: vec![(2, a), (3, b)],
+                ..entry()
+            },
+            hd_dvd(),
+            vec![stored, UnitKey::new(1, b)],
+        ),
+        (
+            "another disc has no use for them",
+            DiscEntry {
+                title_keys: vec![(1, b)],
+                ..units(vec![(1, a)])
+            },
+            disc(),
+            vec![stored],
+        ),
     ] {
         let got = resolve(entry, &disc);
         assert_eq!(got.keys, want, "{case}");
@@ -301,9 +319,11 @@ fn the_keydbs_processing_and_device_keys_open_the_discs_mkb() {
         (PK, 0, pk_cvalue, HASH, &opened[..]),
         (DK, 0x17, dk_cvalue, HASH, &opened[..]),
         (WRONG_PK, 0, pk_cvalue, HASH, &[]),
-        // The pools are for a disc the keydb has, and for no other.
-        (PK, 0, pk_cvalue, "0xccdd", &[]),
-        (DK, 0x17, dk_cvalue, "0xccdd", &[]),
+        // A disc that the keydb does not have.
+        (PK, 0, pk_cvalue, "0xccdd", &opened[..]),
+        (DK, 0x17, dk_cvalue, "0xccdd", &opened[..]),
+        (WRONG_PK, 0, pk_cvalue, "0xccdd", &[]),
+        (DK, 0x17, pk_cvalue, "0xccdd", &[]),
     ] {
         let mkb = [
             mkb_record(0x10, &[0, 0, 0, 0x20, 0, 0, 0, 0x52]),
@@ -311,7 +331,7 @@ fn the_keydbs_processing_and_device_keys_open_the_discs_mkb() {
             mkb_record(0x04, &[slot, 0x00, 0x00, 0x04, 0x00]),
             mkb_record(0x05, &cvalue.to_be_bytes()),
         ];
-        let disc = Disc {
+        let mut disc = Disc {
             hash,
             vid: Some(Vid([0x42; 16])),
             mkb: mkb.concat(),
@@ -319,8 +339,21 @@ fn the_keydbs_processing_and_device_keys_open_the_discs_mkb() {
             ..disc()
         };
         let src = KeydbSource::new(fresh("pool", format!("{pool_row}\n{HASH} = T\n")));
-        let got = src.get_unit_keys(&disc).unwrap();
-        assert_eq!(got, want, "{pool_row} for {hash}");
+        let listed = hash == HASH;
+        let got = src.resolve_unit_keys(&disc).unwrap();
+        assert_eq!(got.keys, want, "{pool_row} for {hash}");
+        assert_eq!(got.matched, listed, "{pool_row} for {hash}");
+        assert_eq!(got.matched_entry.is_some(), listed);
+        assert_eq!(got.store_entries, Some(1));
+        let none_fits = (listed && want.is_empty()).then_some(Miss::NoDerivableKey);
+        assert_eq!(got.miss, none_fits, "{pool_row} for {hash}");
+
+        // Without the Volume ID it says that it is missing, when it is all that is missing.
+        disc.vid = None;
+        let got = src.resolve_unit_keys(&disc).unwrap();
+        assert!(got.keys.is_empty(), "{pool_row} for {hash}");
+        let no_vid = (!want.is_empty()).then_some(Miss::NoVid);
+        assert_eq!(got.miss, no_vid.or(none_fits), "{pool_row} for {hash}");
     }
 }
 

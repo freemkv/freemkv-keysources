@@ -10,8 +10,9 @@ up and gives its Unit Keys. The module `source` has the trait `KeySource`, for a
 your own too. The crate `aacs` of [libfreemkv](https://github.com/freemkv/libfreemkv)
 derives the keys.
 
-- `KeydbSource` reads a local `keydb.cfg`. It can also save and update the file
-  from a downloaded `.zip` or `.gz`. `KeydbSource::shared(path)` gives every
+- `KeydbSource` reads a local `keydb.cfg`, in every form that libaacs reads. For a disc
+  without an entry it tries the processing and device keys of the file. It can also save and
+  update the file from a downloaded `.zip` or `.gz`. `KeydbSource::shared(path)` gives every
   caller in a process one cached index of the file.
 - `OnlineSource` asks a remote key service over HTTPS for the keys of a disc, and for
   the host certificate that some drives need. Any service that follows
