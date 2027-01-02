@@ -590,7 +590,10 @@ fn parse_counts_duplicate_disc_hashes() {
         "the overwritten row must be counted, not vanish"
     );
     // Last wins — pinned so the counter documents the ACTUAL behaviour.
-    assert_eq!(db.get_uk("0xaaaa"), vec![(1, [0x02u8; 16])]);
+    assert_eq!(
+        db.find_disc("0xaaaa").unwrap().unit_keys,
+        [(1, [0x02u8; 16])]
+    );
 }
 
 /// A keydb is a database: EVERY disc row must load, with no count-based cap
@@ -747,7 +750,7 @@ fn disc_row_with_uppercase_0x_prefix_is_parsed() {
         "an uppercase 0X disc row must parse, like every other hex field"
     );
     // The hash is lowercased on the way in, so lookup is unaffected.
-    assert_eq!(db.find_vuk("0xabcdef"), Some([0x33u8; 16]));
+    assert_eq!(db.find_disc("0xabcdef").unwrap().vuk, Some([0x33u8; 16]));
     assert!(is_parseable_entry_line("0XAA = T"));
     assert!(is_parseable_entry_line("0xaa = T"));
     // Still not a disc row without the " = " separator.
@@ -913,7 +916,7 @@ fn disc_entry_field_with_short_hex_is_none_not_panic() {
     assert!(e.media_key.is_none());
 }
 
-// ── find_disc / find_vuk: prefix-agnostic lookup ───────────────────────
+// ── find_disc: prefix-agnostic lookup ───────────────────────
 
 #[test]
 fn find_disc_matches_with_and_without_0x_and_case() {
@@ -925,7 +928,7 @@ fn find_disc_matches_with_and_without_0x_and_case() {
     assert!(db.find_disc("ABCDEF").is_some()); // no prefix
     assert!(db.find_disc("0xabcdef").is_some());
     assert!(db.find_disc("  0xAbCdEf  ").is_some()); // padded + mixed case
-    assert_eq!(db.find_vuk("ABCDEF"), Some([0x33u8; 16]));
+    assert_eq!(db.find_disc("ABCDEF").unwrap().vuk, Some([0x33u8; 16]));
     assert!(db.find_disc("0xDEADBE").is_none());
 }
 
@@ -1055,57 +1058,7 @@ fn disc_entry_no_comment_all_metadata_none_and_fields_still_parse() {
     assert_eq!(e.unit_keys, vec![(2, [0x44u8; 16])]);
 }
 
-// ── Host-cert revocation: parse + host_certs(mkb) filter ────────────────
-
 #[test]
-#[allow(deprecated)]
-fn host_cert_revoked_parses_and_filters_by_mkb() {
-    let revoked_line = format!(
-        "| HC | HOST_PRIV_KEY 0x{} | HOST_CERT 0x{} ; Revoked in MKBv72",
-        "00".repeat(20),
-        "11".repeat(92),
-    );
-    let hc = KeyDb::parse_host_cert(&revoked_line).unwrap();
-    assert_eq!(hc.revoked_at_mkb, Some(72));
-
-    let db = KeyDb::parse(&revoked_line);
-    assert_eq!(db.host_certs.len(), 1);
-    // Revoked in MKBv72 ⇒ unusable at gen >= 72, usable below it.
-    assert!(
-        db.host_certs(Some(72)).is_empty(),
-        "a cert revoked in MKBv72 must be excluded at gen 72"
-    );
-    assert_eq!(
-        db.host_certs(Some(71)).len(),
-        1,
-        "still usable at gen 71 (below the revocation generation)"
-    );
-    assert_eq!(
-        db.host_certs(None).len(),
-        1,
-        "unknown disc MKB ⇒ cannot filter ⇒ cert returned"
-    );
-}
-
-#[test]
-#[allow(deprecated)]
-fn host_cert_without_revocation_included_for_all_mkb() {
-    let line = format!(
-        "| HC | HOST_PRIV_KEY 0x{} | HOST_CERT 0x{}",
-        "00".repeat(20),
-        "22".repeat(92),
-    );
-    let hc = KeyDb::parse_host_cert(&line).unwrap();
-    assert_eq!(hc.revoked_at_mkb, None);
-
-    let db = KeyDb::parse(&line);
-    assert_eq!(db.host_certs(Some(99)).len(), 1);
-    assert_eq!(db.host_certs(Some(1)).len(), 1);
-    assert_eq!(db.host_certs(None).len(), 1);
-}
-
-#[test]
-#[allow(deprecated)]
 fn hc2_revocation_propagates_when_hc_has_none() {
     // The HC line carries no annotation; the revocation lives on the HC2
     // line. The combined cert must still be filtered by that generation
@@ -1120,57 +1073,6 @@ fn hc2_revocation_propagates_when_hc_has_none() {
     let db = KeyDb::parse(&cfg);
     assert_eq!(db.host_certs.len(), 1, "HC2 augments the preceding HC");
     assert_eq!(db.host_certs[0].revoked_at_mkb, Some(72));
-    assert!(
-        db.host_certs(Some(72)).is_empty(),
-        "combined cert revoked in MKBv72 must be excluded at gen 72"
-    );
-    assert_eq!(
-        db.host_certs(Some(71)).len(),
-        1,
-        "still usable below gen 72"
-    );
-}
-
-// ── Standalone accessors: get_vid / get_uk / get_uks ────────────────────
-
-#[test]
-fn get_vid_hit_and_miss() {
-    let i = "22".repeat(16);
-    let line = format!("0xABCDEF = T | I | 0x{i}");
-    let db = KeyDb::parse(&line);
-    // Hit — prefix-agnostic, same form find_disc accepts.
-    assert_eq!(db.get_vid("ABCDEF"), Some([0x22u8; 16]));
-    assert_eq!(db.get_vid("0xabcdef"), Some([0x22u8; 16]));
-    // Miss.
-    assert_eq!(db.get_vid("0xDEADBE"), None);
-}
-
-#[test]
-fn get_uk_hit_and_miss() {
-    let k1 = "01".repeat(16);
-    let k2 = "02".repeat(16);
-    let line = format!("0xABCDEF = T | U | 1-0x{k1} 2-0x{k2}");
-    let db = KeyDb::parse(&line);
-    assert_eq!(
-        db.get_uk("ABCDEF"),
-        vec![(1, [0x01u8; 16]), (2, [0x02u8; 16])]
-    );
-    // Miss ⇒ empty.
-    assert!(db.get_uk("0xDEADBE").is_empty());
-}
-
-#[test]
-fn get_uks_lists_only_entries_with_unit_keys() {
-    let k = "03".repeat(16);
-    let v = "33".repeat(16);
-    let with_uk = format!("0xAAAA = T | U | 1-0x{k}");
-    // An entry with only a VUK (no unit keys) must be excluded.
-    let no_uk = format!("0xBBBB = T | V | 0x{v}");
-    let db = KeyDb::parse(&format!("{with_uk}\n{no_uk}\n"));
-    let uks = db.get_uks();
-    assert_eq!(uks.len(), 1, "only the entry with unit keys is listed");
-    assert_eq!(uks[0].0, "0xaaaa");
-    assert_eq!(uks[0].1, vec![(1, [0x03u8; 16])]);
 }
 
 /// `parse_digits_after` must return `None`, not panic or misparse, when
@@ -1181,19 +1083,6 @@ fn parse_digits_after_marker_with_no_trailing_digits_is_none() {
     assert_eq!(parse_digits_after::<u32>("MKBv", "MKBv"), None);
     assert_eq!(parse_digits_after::<u32>("MKBv/BEE", "MKBv"), None);
     assert_eq!(parse_digits_after::<u32>("no marker here", "MKBv"), None);
-}
-
-/// `iter_disc_entries` yields every parsed disc, independent of hash
-/// lookup — Path 3's full-scan use.
-#[test]
-fn iter_disc_entries_yields_every_disc() {
-    let k = "01".repeat(16);
-    let db = KeyDb::parse(&format!(
-        "0xAAAA = A | U | 1-0x{k}\n0xBBBB = B | U | 1-0x{k}\n"
-    ));
-    let mut hashes: Vec<&str> = db.iter_disc_entries().map(|e| &*e.disc_hash).collect();
-    hashes.sort();
-    assert_eq!(hashes, vec!["0xaaaa", "0xbbbb"]);
 }
 
 // `to_keydb_cfg` emits the sibling `| HC2 |` line for AACS 2.0
@@ -1317,58 +1206,6 @@ fn hc_line_without_note_is_live() {
     );
     let hc = KeyDb::parse_host_cert(&line).unwrap();
     assert_eq!(hc.revoked_at_mkb, None, "no note ⇒ never revoked");
-}
-
-// ── host_certs(mkb): the exact per-generation revocation filter ─────────
-
-/// The hardware-critical filter: several certs revoked at DIFFERENT
-/// generations plus one live cert. Each cert carries a distinct marker byte
-/// so the returned SET is identified exactly, not merely counted. A cert
-/// revoked at generation R is usable iff the disc's generation is `< R`.
-#[test]
-#[allow(deprecated)]
-fn host_certs_filters_several_certs_across_mkb_generations() {
-    let hc = |marker: u8, note: &str| {
-        format!(
-            "| HC | HOST_PRIV_KEY 0x{} | HOST_CERT 0x{}{}\n",
-            "00".repeat(20),
-            format!("{marker:02x}").repeat(92),
-            note
-        )
-    };
-    let cfg = format!(
-        "{}{}{}{}{}",
-        hc(0x53, " ; Revoked in MKBv53"),
-        hc(0x58, " ; Revoked in MKBv58"),
-        hc(0x70, " ; Revoked in MKBv70"),
-        hc(0x72, " ; Revoked in MKBv72"),
-        hc(0x11, ""), // live: no revocation note
-    );
-    let db = KeyDb::parse(&cfg);
-    assert_eq!(db.host_certs.len(), 5);
-
-    // The first cert byte of each cert host_certs(mkb) hands back, sorted.
-    let markers = |mkb: Option<u32>| {
-        let mut m: Vec<u8> = db
-            .host_certs(mkb)
-            .iter()
-            .map(|c| c.certificate[0])
-            .collect();
-        m.sort_unstable();
-        m
-    };
-
-    // gen 77: every revocation has fired; only the live cert survives.
-    assert_eq!(markers(Some(77)), vec![0x11]);
-    // gen 50: below every revocation ⇒ all five are usable.
-    assert_eq!(markers(Some(50)), vec![0x11, 0x53, 0x58, 0x70, 0x72]);
-    // gen 58: revoked-at-53 and revoked-at-58 are out at the boundary
-    // (disc_gen < revoked is false); 70, 72 and the live cert remain.
-    assert_eq!(markers(Some(58)), vec![0x11, 0x70, 0x72]);
-    // gen 70: 70 itself is out at its own generation; only 72 + live remain.
-    assert_eq!(markers(Some(70)), vec![0x11, 0x72]);
-    // unknown disc MKB ⇒ cannot filter ⇒ every cert is returned.
-    assert_eq!(markers(None), vec![0x11, 0x53, 0x58, 0x70, 0x72]);
 }
 
 // ── Cert selection by the embedded 6-byte Host ID ──────────────────────
@@ -1657,7 +1494,10 @@ fn to_keydb_cfg_round_trip_keeps_every_disc_entry() {
     };
     let db = KeyDb::parse(&input);
     assert_eq!(db.disc_entries.len(), 3);
-    assert_eq!(db.get_uk("0xcc"), [(1, [4; 16]), (2, [5; 16])]);
+    assert_eq!(
+        db.find_disc("0xcc").unwrap().unit_keys,
+        [(1, [4; 16]), (2, [5; 16])]
+    );
     assert_eq!(rows(&KeyDb::parse(&db.to_keydb_cfg())), rows(&db));
 }
 

@@ -19,7 +19,7 @@ publish = false
 # bare version req to the libfreemkv git tag (local dev overrides it to a path).
 libfreemkv = "1.8"
 # OnlineSource: the key service protocol over HTTPS.
-ureq = { version = "3", features = ["json"] }
+ureq = "3"
 serde_json = "1"
 # KeydbSource::save: decompress a downloaded keydb (.zip / .gz). Same versions
 # already in the resolved graph via libfreemkv — no new tree, no new HTTP stack.

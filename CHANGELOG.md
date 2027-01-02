@@ -16,9 +16,9 @@
 - The title of the disc is no longer sent to the key service.
 - HTTP 422 from a key service now means that the URL is wrong (E7041).
 
-### Fixed
+### Removed
 
-- With several sources (`MultiSource`), one that cannot give its host certificates no longer hides those of the others.
+- What no program used: `MultiSource` (libfreemkv's `KeyRing` asks a list of sources in order), `keydb_search_paths`, `check_keyserver_url` and `KeyserverUrlFault` (`KeyserverUrlRejection::is_temporary` tells the two apart), the method `KeydbSource::host_certs()` without an argument (the one of the `KeySource` trait stays), the accessors `find_vuk`, `get_vid`, `get_uk`, `get_uks`, `iter_disc_entries`, `host_certs` and `host_certs_ranked` of `KeyDb` (`find_disc` and its public fields have all of it), and the re-exports `MIN_SAMPLE_UNITS` and `DiscInputs`.
 
 ## [1.8.15] — 2026-12-30
 

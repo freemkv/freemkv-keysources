@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use libfreemkv::aacs::types::{HostCert, UnitKey};
 use libfreemkv::halt::Liveness;
-use libfreemkv::keysource::{DecodeSampleSet, DiscFile, ResolveCtx};
+use libfreemkv::keysource::{DecodeSampleSet, DiscFile, MIN_SAMPLE_UNITS, ResolveCtx};
 use libfreemkv::{Error, Halt, KeySource};
 use ureq::config::Config;
 use ureq::http::Uri;
@@ -32,16 +32,6 @@ const FIRST_BYTE_RATE: u64 = 256 * 1024;
 const MAX_QUERY_WORKERS_PER_HOST: usize = 4;
 /// How often a waiting caller re-checks its halt (the Stop design's `WAIT_SLICE`).
 pub(crate) const WORKER_POLL_SLICE: Duration = Duration::from_millis(20);
-/// Minimum encrypted-content samples the online source will send in one key
-/// request — re-exported from the base crate
-/// ([`libfreemkv::keysource::MIN_SAMPLE_UNITS`]) so this crate and
-/// libfreemkv's own FMTS forensic query share ONE value.
-///
-/// A request carrying fewer samples is refused (empty result, never sent)
-/// since the service identifies the key by which submitted unit it decrypts
-/// and too few risks a false-positive match. Kept public so gathering
-/// callers (the CLI, autorip) sample at least this many.
-pub use libfreemkv::keysource::MIN_SAMPLE_UNITS;
 /// The most content samples a key service is given at once.
 const MAX_SAMPLE_UNITS: usize = 64;
 /// Hard cap on the key-service response body. A real unit-key reply is a few

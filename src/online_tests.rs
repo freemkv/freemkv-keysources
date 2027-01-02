@@ -605,9 +605,6 @@ impl ResolveCtx for GuardCtx {
     fn disc_hash(&self) -> &str {
         DISC_HASH
     }
-    fn title(&self) -> Option<&str> {
-        None
-    }
     fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
         None
     }
@@ -1481,9 +1478,6 @@ fn a_pending_stop_returns_before_anything_is_read() {
     impl ResolveCtx for CountingCtx {
         fn disc_hash(&self) -> &str {
             DISC_HASH
-        }
-        fn title(&self) -> Option<&str> {
-            None
         }
         fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
             None

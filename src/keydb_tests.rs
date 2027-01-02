@@ -35,9 +35,6 @@ impl ResolveCtx for MockCtx {
     fn disc_hash(&self) -> &str {
         &self.disc_hash
     }
-    fn title(&self) -> Option<&str> {
-        None
-    }
     fn vid(&self) -> Option<Vid> {
         self.vid
     }
@@ -104,16 +101,6 @@ fn committed(uks: &[UnitKey]) -> Vec<(u32, [u8; 16])> {
 }
 
 const HASH: &str = "0xaabb";
-
-// MockCtx implements the full trait so it can stand in for a real disc,
-// but KeydbSource never calls title()/samples(); exercise them directly
-// so the mock's trait surface is proven correct too.
-#[test]
-fn mock_ctx_title_and_samples_are_stubbed_correctly() {
-    let c = ctx(HASH, Vec::new(), None);
-    assert_eq!(c.title(), None);
-    assert_eq!(c.samples(4).unwrap(), Vec::<Vec<u8>>::new());
-}
 
 // Issue #46 — de-conflated resolution: a matched entry with a Media Key but
 // NO VID on this path (locked VID-per-path rule) is reported `matched` with a
@@ -587,7 +574,7 @@ fn host_certs_ranked_orders_unannotated_then_latest_revocation_first() {
         |certs: Vec<HostCert>| -> Vec<u8> { certs.iter().map(|c| c.certificate[0]).collect() };
     let want = vec![0xA1, 0xB2, 0x72, 0x68];
     assert_eq!(
-        markers(src.host_certs()),
+        markers(src.host_certs(None)),
         want,
         "inherent (production credentials)"
     );
@@ -604,7 +591,7 @@ fn host_certs_ranked_orders_unannotated_then_latest_revocation_first() {
 #[test]
 fn host_certs_empty_when_keydb_missing() {
     let src = KeydbSource::new("/nonexistent/path/keydb.cfg");
-    assert!(src.host_certs().is_empty());
+    assert!(src.host_certs(None).is_empty());
     assert!(KeySource::host_certs(&src, None).is_empty());
     assert!(KeySource::host_certs(&src, Some(68)).is_empty());
 }
@@ -649,7 +636,7 @@ fn repeated_lookups_parse_the_keydb_once() {
     pin_mtime(&path);
 
     let src = KeydbSource::new(&path);
-    assert_eq!(src.host_certs().len(), 1);
+    assert_eq!(src.host_certs(None).len(), 1);
     assert_eq!(KeySource::host_certs(&src, Some(70)).len(), 1);
     assert!(
         src.get_unit_keys(&ctx(HASH, Vec::new(), None))
@@ -678,13 +665,13 @@ fn a_changed_keydb_file_is_reparsed() {
     };
     std::fs::write(&path, hc("00", 92)).unwrap();
     let src = KeydbSource::new(&path);
-    assert_eq!(src.host_certs()[0].certificate.len(), 92);
+    assert_eq!(src.host_certs(None)[0].certificate.len(), 92);
 
     // A different LENGTH guarantees a different stamp regardless of the
     // filesystem's mtime resolution.
     std::fs::write(&path, hc("11", 100)).unwrap();
     assert_eq!(
-        src.host_certs()[0].certificate.len(),
+        src.host_certs(None)[0].certificate.len(),
         100,
         "a replaced keydb must be re-read, not served from a stale cache"
     );
@@ -1103,7 +1090,7 @@ fn host_certs_swallows_a_corrupt_keydb_into_an_empty_list() {
     std::fs::write(&path, [0xffu8, 0xfe]).unwrap();
     let src = KeydbSource::new(&path);
     assert!(
-        src.host_certs().is_empty(),
+        src.host_certs(None).is_empty(),
         "a corrupt keydb must yield no host certs, not panic"
     );
 }
@@ -1722,7 +1709,7 @@ fn two_shared_handles_for_one_path_parse_once() {
         b.get_unit_keys(&ctx(HASH, Vec::new(), None)).unwrap()[0].key,
         [0x01u8; 16]
     );
-    assert_eq!(b.host_certs().len(), 0);
+    assert_eq!(b.host_certs(None).len(), 0);
     assert_eq!(
         b.parse_count(),
         1,
@@ -1946,7 +1933,7 @@ fn a_fifo_keydb_is_read_once_and_answers_every_lookup() {
             keys(HASH),
             keys(HASH),
             keys("0xccdd"),
-            src.host_certs().len() + KeySource::host_certs(&src, None).len(),
+            src.host_certs(None).len() + KeySource::host_certs(&src, None).len(),
             src.parse_count(),
         )
     });
@@ -1979,9 +1966,6 @@ struct HaltCtx(MockCtx, libfreemkv::Halt);
 impl ResolveCtx for HaltCtx {
     fn disc_hash(&self) -> &str {
         self.0.disc_hash()
-    }
-    fn title(&self) -> Option<&str> {
-        self.0.title()
     }
     fn vid(&self) -> Option<Vid> {
         self.0.vid()
@@ -2333,9 +2317,6 @@ struct HdCtx(MockCtx, Vec<u8>);
 impl ResolveCtx for HdCtx {
     fn disc_hash(&self) -> &str {
         self.0.disc_hash()
-    }
-    fn title(&self) -> Option<&str> {
-        None
     }
     fn vid(&self) -> Option<Vid> {
         None

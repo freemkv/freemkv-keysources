@@ -5,7 +5,6 @@
 //! [`crate::KeydbSource`] and its line index run the same row checks as [`KeyDb::parse`], so a
 //! change to which rows load belongs here. [`KeyDb::load`] returns a plain
 //! [`std::io::Result`], not libfreemkv's error type.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -421,10 +420,11 @@ pub(crate) fn disc_row_hash(line: &str) -> Option<&str> {
     Some(hash)
 }
 
-/// Every host cert, best first (see [`KeyDb::host_certs_ranked`]).
+/// Every host cert, best first, with no disc input: certs with no `Revoked in MKBv<N>` note in
+/// file order, then revoked ones by latest revocation (a later one is the better bet without
+/// knowing the disc's generation).
 pub(crate) fn rank_host_certs(certs: &[KeydbHostCert]) -> Vec<HostCert> {
     let mut ranked: Vec<&KeydbHostCert> = certs.iter().collect();
-    // Stable sort: ties (every unannotated cert, equal revocations) keep file order.
     ranked.sort_by_key(|hc| {
         let r = hc.revoked_at_mkb;
         (r.is_some(), std::cmp::Reverse(r.unwrap_or(0)))
@@ -549,22 +549,6 @@ impl KeyDb {
         Ok(Self::parse_counted(&data))
     }
 
-    /// Look up a disc by its hash. Returns the VUK if found.
-    pub fn find_vuk(&self, disc_hash: &str) -> Option<[u8; 16]> {
-        let hash = disc_hash
-            .trim()
-            .to_lowercase()
-            .trim_start_matches("0x")
-            .to_string();
-        // Try with 0x prefix and without; every stored key currently carries
-        // the prefix, so the no-prefix fallback is a defensive match kept for
-        // the prefix-agnostic lookup contract.
-        self.disc_entries
-            .get(format!("0x{hash}").as_str())
-            .or_else(|| self.disc_entries.get(hash.as_str()))
-            .and_then(|e| e.vuk)
-    }
-
     /// Look up a disc by its hash. Returns the full entry.
     pub fn find_disc(&self, disc_hash: &str) -> Option<&DiscEntry> {
         let hash = disc_hash
@@ -577,64 +561,6 @@ impl KeyDb {
         self.disc_entries
             .get(format!("0x{hash}").as_str())
             .or_else(|| self.disc_entries.get(hash.as_str()))
-    }
-
-    /// Iterate every disc entry.
-    pub fn iter_disc_entries(&self) -> impl Iterator<Item = &DiscEntry> {
-        self.disc_entries.values()
-    }
-
-    /// The host certs usable at MKB generation `mkb`.
-    ///
-    /// A cert annotated `Revoked in MKBv<R>` is unusable once the disc's MKB
-    /// generation reaches `R` (an AACS MKB revokes a cert from its own
-    /// generation onward), so it is included only while `gen < R`. When `mkb`
-    /// is `None` the disc's generation is unknown and cannot be filtered, so
-    /// every cert is returned; certs with no revocation annotation are always
-    /// returned.
-    #[deprecated(note = "use host_certs_ranked; host cert selection takes no disc input")]
-    pub fn host_certs(&self, mkb: Option<u32>) -> Vec<HostCert> {
-        self.host_certs
-            .iter()
-            .filter(|hc| match (hc.revoked_at_mkb, mkb) {
-                (None, _) => true,
-                (Some(_), None) => true,
-                (Some(revoked), Some(disc_gen)) => disc_gen < revoked,
-            })
-            .map(|hc| hc.cert.clone())
-            .collect()
-    }
-
-    /// Every host cert, best first, with no disc input: certs with no `Revoked in
-    /// MKBv<N>` note in file order, then revoked ones by latest revocation (a later
-    /// revocation is the better bet without knowing the disc's generation).
-    pub fn host_certs_ranked(&self) -> Vec<HostCert> {
-        rank_host_certs(&self.host_certs)
-    }
-
-    /// Standalone keydb accessor: the disc's Volume ID (the keydb `I` token),
-    /// looked up by the same disc-hash form [`Self::find_disc`] accepts. Pure
-    /// file lookup; no crypto/derivation.
-    pub fn get_vid(&self, disc_hash: &str) -> Option<[u8; 16]> {
-        self.find_disc(disc_hash).and_then(|e| e.vid)
-    }
-
-    /// Standalone keydb accessor: the disc's stored unit (title) keys, cloned.
-    /// Empty when the disc is absent or carries no unit keys. Pure file lookup.
-    pub fn get_uk(&self, disc_hash: &str) -> Vec<NumberedUnitKey> {
-        self.find_disc(disc_hash)
-            .map(|e| e.unit_keys.clone())
-            .unwrap_or_default()
-    }
-
-    /// Standalone keydb accessor: `(disc_hash, unit_keys)` for every disc entry
-    /// that carries at least one unit key. Pure file lookup.
-    pub fn get_uks(&self) -> Vec<(String, Vec<NumberedUnitKey>)> {
-        self.disc_entries
-            .values()
-            .filter(|e| !e.unit_keys.is_empty())
-            .map(|e| (e.disc_hash.to_string(), e.unit_keys.clone()))
-            .collect()
     }
 
     /// Serialize back to keydb.cfg text — the INVERSE of [`Self::parse`], so the

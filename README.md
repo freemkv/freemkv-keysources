@@ -21,7 +21,6 @@ does all key derivation.
   the BD+ files `BDSVM/*.svm`. The BD+ files go out in the background after the answer, also
   when the service has no key. When an earlier source has the keys, the service is not asked and
   gets nothing.
-- `MultiSource` tries several sources in order.
 - `keydb_format` exposes the `keydb.cfg` parser (`KeyDb`, `DiscEntry`).
 
 It is not published on crates.io. Depend on it by git tag, like the other
