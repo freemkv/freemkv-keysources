@@ -233,7 +233,7 @@ impl Lookup<'_> {
                 self.bdplus_unreadable.set(true);
             }
             result = result.and(given.map(drop));
-            self.halt.check().map_err(|e| (e, None))?;
+            self.halt.check().map_err(|_| (Error::Halted, None))?;
         }
         result
     }
