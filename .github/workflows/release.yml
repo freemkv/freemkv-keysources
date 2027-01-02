@@ -33,7 +33,7 @@ jobs:
 
   # Tests run as a PARALLEL TRIPWIRE: they fail the run if they fail, but the
   # release job does NOT `needs:` this job. The tag decision was already gated by
-  # CI (ci.yml on dev, then a green qa.yml on the same commit).
+  # CI (ci.yml and qa.yml on qa).
   #
   # Cargo.lock is now committed (issue #15), but --locked is still omitted: on
   # the runner the libfreemkv dep resolves from crates.io, not the local path
