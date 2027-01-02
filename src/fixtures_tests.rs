@@ -5,9 +5,35 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use libfreemkv::aacs::types::DeviceKey;
-
+use crate::aacs::types::DeviceKey;
 use crate::keydb_format::{DiscEntry, KeydbHostCert};
+use crate::source::Progress;
+
+/// Counts the progress it hears of.
+#[derive(Default)]
+pub(crate) struct Beats {
+    count: AtomicU64,
+    // Each call under way holds a clone.
+    busy: Arc<()>,
+}
+
+impl Beats {
+    pub(crate) fn get(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+    pub(crate) fn is_busy(&self) -> bool {
+        Arc::strong_count(&self.busy) > 1
+    }
+}
+
+impl Progress for Beats {
+    fn bump(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+    fn busy(&self) -> Box<dyn std::any::Any> {
+        Box::new(self.busy.clone())
+    }
+}
 
 /// A new, empty folder under the crate's gitignored `target/`, not `/tmp`.
 pub(crate) fn scratch(tag: &str) -> PathBuf {

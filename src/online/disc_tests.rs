@@ -5,7 +5,6 @@ use super::super::disc::{
     read_taken, send_one_later, tar,
 };
 use super::*;
-use libfreemkv::error as codes;
 use std::collections::BTreeSet;
 use std::io::Cursor;
 
@@ -43,19 +42,19 @@ impl ResolveCtx for ExampleDisc {
     fn disc_hash(&self) -> &str {
         &self.hash
     }
-    fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
+    fn vid(&self) -> Option<crate::aacs::types::Vid> {
         let vid = example_bytes("volume_id.bin").try_into().expect("16 bytes");
-        Some(libfreemkv::aacs::types::Vid(vid))
+        Some(crate::aacs::types::Vid(vid))
     }
-    fn mkb(&self) -> Result<&[u8], Error> {
-        Ok(example_bytes("mkb.bin"))
+    fn mkb(&self) -> &[u8] {
+        example_bytes("mkb.bin")
     }
-    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-        Ok(&[])
+    fn enc_title_keys(&self) -> &[[u8; 16]] {
+        &[]
     }
-    fn samples(&self, n: usize) -> Result<Vec<Vec<u8>>, Error> {
+    fn samples(&self, n: usize) -> Vec<Vec<u8>> {
         let samples = self.samples.chunks(6144).take(n);
-        Ok(samples.map(<[u8]>::to_vec).collect())
+        samples.map(<[u8]>::to_vec).collect()
     }
     fn unit_key_ro(&self) -> &[u8] {
         example_bytes("key_file.bin")
@@ -122,7 +121,7 @@ fn the_client_sends_the_examples_and_reads_the_example_answers() {
         let src = source_at(host, addr);
         let keys = keys_of(&src, kind, &disc).expect("keys");
 
-        let sample_list = disc.samples(64).unwrap();
+        let sample_list = disc.samples(64);
         assert_eq!(sample_list.len(), MIN_SAMPLE_UNITS);
         for sample in &sample_list {
             let opened = |key: &[u8; 16]| {
@@ -223,7 +222,7 @@ fn openapi_json_describes_what_the_client_sends_and_accepts() {
     });
     let src = cert_source("openapi.test", addr);
     assert_eq!(ask(&src, &ctx_with_mkb(0)), Ok(0));
-    let _ = src.test_connection();
+    let _ = src.check_service();
     assert!(scan_cert(&src).is_none());
     let sent: BTreeSet<String> = asked(&seen)
         .iter()
@@ -392,7 +391,7 @@ fn every_request_carries_the_token_and_the_type_of_its_body() {
         let mut src = source_at(host, addr);
         src.service.secret = token.into();
         assert_eq!(ask(&src, &ctx_with_mkb(0)), Ok(0));
-        let _ = src.test_connection();
+        let _ = src.check_service();
         let seen = lock(&seen);
         assert_eq!(seen.len(), 5);
         for r in seen.iter() {
@@ -449,7 +448,7 @@ fn a_409_gets_what_is_missing_and_one_more_question() {
         (
             "again-409.test",
             (409, r#"{"need":["mkb"]}"#),
-            Err(codes::E_KEY_SERVICE_BAD_REPLY),
+            Err(Error::KeyServiceBadReply),
         ),
     ] {
         let asks = AtomicUsize::new(0);
@@ -477,7 +476,7 @@ fn a_409_gets_what_is_missing_and_one_more_question() {
     }
 }
 
-// The other half of a segment: libfreemkv asks again with other samples.
+// The other half of a segment: the caller asks again with other samples.
 #[test]
 fn other_samples_of_the_same_disc_go_to_the_same_id_without_the_rest() {
     let (addr, seen) = service(&["samples", "mkb"], &[], (404, ""));
@@ -507,7 +506,7 @@ fn after_a_failure_the_exchange_starts_anew() {
     for _ in 0..2 {
         assert_eq!(
             ask(&src, &ctx_with_mkb(0)),
-            Err(codes::E_KEY_SERVICE_SERVER_ERROR)
+            Err(Error::KeyServiceServerError)
         );
     }
     assert_eq!(asked(&seen)[3], "POST /v1/disc");
@@ -517,13 +516,8 @@ fn after_a_failure_the_exchange_starts_anew() {
 fn an_upload_that_is_not_taken_is_no_failure_and_a_fault_is_one() {
     for (host, status, want, requests) in [
         ("put404.test", 404, Ok(1), 3),
-        (
-            "put503.test",
-            503,
-            Err(codes::E_KEY_SERVICE_SERVER_ERROR),
-            2,
-        ),
-        ("put200.test", 200, Err(codes::E_KEY_SERVICE_BAD_REPLY), 2),
+        ("put503.test", 503, Err(Error::KeyServiceServerError), 2),
+        ("put200.test", 200, Err(Error::KeyServiceBadReply), 2),
     ] {
         let put = move |name: &str| if name == "samples" { status } else { 204 };
         let (addr, seen) = service_that(&["samples"], &["bdplus"], (200, KEYS), put);
@@ -620,7 +614,7 @@ fn a_stop_while_the_bdplus_files_are_read_is_a_stop() {
         bdplus: || Err(Error::Halted),
         ..Default::default()
     };
-    assert_eq!(ask(&src, &disc), Err(codes::E_HALTED));
+    assert_eq!(ask(&src, &disc), Err(Error::Halted));
     assert!(bodies_of(&seen, "bdplus").is_empty());
 }
 
@@ -720,9 +714,7 @@ fn bdplus_files_that_cannot_be_read_are_not_sent() {
     let disc = GuardCtx {
         bdplus: || {
             Err(Error::DiscRead {
-                sector: 1,
-                status: None,
-                sense: None,
+                reason: "E6000".into(),
             })
         },
         ..Default::default()
@@ -756,7 +748,7 @@ fn an_upload_whose_file_turns_out_to_be_unreadable_is_broken_off() {
     assert_eq!(ask(&src, &disc), Ok(1));
 
     let tar = tar(disc.bdplus_files().unwrap()).expect("a tar");
-    let given = put(&src.service, ID, "bdplus", tar, &Halt::new());
+    let given = put(&src.service, ID, "bdplus", tar, &Halt::default());
     assert!(matches!(given, Ok(Given::Unreadable)));
 }
 
@@ -833,7 +825,7 @@ fn a_tar_that_cannot_be_right_is_not_made() {
 
 #[test]
 fn the_log_tells_the_two_refusals_apart_and_holds_no_id_token_or_key() {
-    let halt = Halt::new();
+    let halt = Halt::default();
     let (addr, _) = service(&["samples"], &["bdplus"], (200, KEYS));
     let good = source_at("log-good.test", addr).service;
     let (addr, _) = key_service(|_| (404, String::new()));
@@ -876,6 +868,6 @@ fn a_failed_upload_afterwards_is_one_debug_line() {
     });
     let lines: Vec<_> = log.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(lines.len(), 1, "{log}");
-    assert!(lines[0].starts_with("DEBUG") && lines[0].contains("error_code"));
+    assert!(lines[0].starts_with("DEBUG") && lines[0].contains("error=the connection"));
     assert!(!log.contains(ID), "{log}");
 }

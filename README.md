@@ -4,10 +4,11 @@
 
 # freemkv-keysources
 
-Pluggable AACS key sources for
-[libfreemkv](https://github.com/freemkv/libfreemkv). Each source looks a disc up
-and hands libfreemkv its terminal Unit Keys via `get_unit_keys`. The library
-does all key derivation.
+Where the Unit Keys of an AACS disc come from, for
+[freemkv](https://github.com/freemkv/freemkv) and other programs. Each source looks a disc
+up and gives its Unit Keys. The module `source` has the trait `KeySource`, for a source of
+your own too. The crate `aacs` of [libfreemkv](https://github.com/freemkv/libfreemkv)
+derives the keys.
 
 - `KeydbSource` reads a local `keydb.cfg`. It can also save and update the file
   from a downloaded `.zip` or `.gz`. `KeydbSource::shared(path)` gives every

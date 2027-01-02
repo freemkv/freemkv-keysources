@@ -7,13 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use libfreemkv::aacs::types::{HostCert, UnitKey};
-use libfreemkv::halt::{Liveness, Recv, WAIT_SLICE};
-use libfreemkv::keysource::{DecodeSampleSet, DiscFile, MIN_SAMPLE_UNITS, ResolveCtx};
-// Addresses no connection can reach (unspecified, multicast, broadcast, Class E); LAN,
-// loopback and link-local are valid home-network targets. One rule shared with libfreemkv.
-use libfreemkv::mux::is_blocked_ip;
-use libfreemkv::{Error, Halt, KeySource};
 use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
@@ -22,7 +15,10 @@ use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
 };
 
-use crate::{exact_hex, lock};
+use crate::aacs::types::{HostCert, UnitKey};
+use crate::halt::{self, WAIT_SLICE};
+use crate::source::{DiscFile, Halt, KeySource, MIN_SAMPLE_UNITS, Progress, ResolveCtx};
+use crate::{Error, exact_hex, lock};
 
 mod disc;
 use disc::{KeyKind, Known, Lookup, Upload, protocol_hash};
@@ -263,6 +259,22 @@ fn resolve_and_guard(url: &str) -> Result<Vec<SocketAddr>, KeyserverUrlRejection
     Ok(addrs)
 }
 
+/// Whether no connection can reach `ip`: an unspecified, multicast, broadcast or reserved (Class E)
+/// address. Those of a home network and of this machine are fine.
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_multicast() || v4.octets()[0] == 0 || v4.octets()[0] >= 240,
+        // An IPv4-mapped address (::ffff:x.x.x.x) is judged as its IPv4 address.
+        IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_blocked_ip(v4.into()))
+        }
+    }
+}
+
 fn guard(ip: IpAddr) -> Result<(), KeyserverUrlRejection> {
     if is_blocked_ip(ip) {
         let message = format!("refusing to connect to invalid address {ip}");
@@ -378,10 +390,10 @@ struct IdleTransport<In> {
 }
 
 thread_local! {
-    // Liveness for the query in flight on THIS thread (§2.7, T29), bumped by
+    // Who hears of the query in flight on THIS thread (§2.7, T29), bumped by
     // IdleTransport on every byte moved. Thread-local: ureq's cached Agent
     // reuses one connector across queries whose ctx.progress() differs.
-    static ACTIVE_QUERY_PROGRESS: std::cell::RefCell<Option<Liveness>> =
+    static ACTIVE_QUERY_PROGRESS: std::cell::RefCell<Option<Arc<dyn Progress>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -466,7 +478,7 @@ impl Wire {
     }
 }
 
-// Bump this thread's active query Liveness, if `Lookup::start` set one; a no-op
+// Bump this thread's active query progress, if `Lookup::start` set one; a no-op
 // off a worker thread (or with no ctx.progress()).
 fn bump_active_progress() {
     ACTIVE_QUERY_PROGRESS.with_borrow(|progress| {
@@ -618,7 +630,7 @@ fn poll<T>(
     ready: impl Fn() -> Option<T>,
 ) -> Result<Option<T>, Error> {
     loop {
-        halt.check()?;
+        halt::check(halt)?;
         if let Some(value) = ready() {
             return Ok(Some(value));
         }
@@ -670,7 +682,7 @@ fn start_worker<T: Send + 'static>(
 // ureq"; on Stop it returns `Halted` within a slice, and the worker is abandoned: its answer is
 // dropped with the channel.
 fn worker_answer<T>(answer: &mpsc::Receiver<T>, halt: &Halt) -> Result<T, Error> {
-    if let Recv::Item(answer) = halt.recv_timeout(answer, Duration::MAX)? {
+    if let Some(answer) = halt::recv(halt, answer)? {
         return Ok(answer);
     }
     tracing::warn!(
@@ -751,7 +763,7 @@ impl OnlineSource {
         {
             tracing::error!(
                 target: "freemkv::keysource",
-                error_code = Error::KeyServiceUrlInvalid.code(),
+                error = %Error::KeyServiceUrlInvalid,
                 "key-service URL is not https:// — refusing to send key material \
                  and credentials in cleartext; the service was NOT asked about this disc \
                  (fix the URL scheme), which is not the same as this disc having no key"
@@ -761,7 +773,7 @@ impl OnlineSource {
         if !token_is_sendable(&self.service.secret) {
             tracing::error!(
                 target: "freemkv::keysource",
-                error_code = Error::KeyServiceTokenInvalid.code(),
+                error = %Error::KeyServiceTokenInvalid,
                 token_chars = self.service.secret.chars().count(),
                 bad_chars = self.service.secret.chars().filter(|c| !c.is_ascii_graphic()).count(),
                 "key-service token holds characters no token has (a space or a non-ASCII \
@@ -774,7 +786,7 @@ impl OnlineSource {
 
     /// Asks `/v1/status`, with the token and nothing about a disc. `Err` is the failure a rip
     /// would get; [`take_last_decode_reachability`] has the HTTP status.
-    pub fn test_connection(&self) -> Result<KeyserverAnswer, Error> {
+    pub fn check_service(&self) -> Result<KeyserverAnswer, Error> {
         tracing::info!(
             target: "freemkv::keysource",
             url_chars = self.service.base_url.chars().count(),
@@ -808,7 +820,7 @@ impl OnlineSource {
         }
         self.check_config()?;
         // A pending Stop returns before any disc material is read.
-        halt.check()?;
+        halt::check(halt)?;
         let Some(disc_hash) = protocol_hash(ctx.disc_hash()) else {
             tracing::info!(
                 target: "freemkv::keysource",
@@ -817,13 +829,10 @@ impl OnlineSource {
             );
             return Ok(Vec::new());
         };
-        // Prove the minimum by TYPE: `DecodeSampleSet` only exists with >=
-        // MIN_SAMPLE_UNITS units, so the service can't be given too few
-        // (which risks it matching an incidental unit — FMTS).
-        let mut gathered = ctx.samples(MAX_SAMPLE_UNITS).unwrap_or_default();
-        gathered.truncate(MAX_SAMPLE_UNITS);
-        let n = gathered.len();
-        let Some(samples) = DecodeSampleSet::new(gathered) else {
+        let mut samples = ctx.samples(MAX_SAMPLE_UNITS);
+        samples.truncate(MAX_SAMPLE_UNITS);
+        let n = samples.len();
+        if n < MIN_SAMPLE_UNITS {
             tracing::info!(
                 target: "freemkv::keysource",
                 samples = n,
@@ -831,7 +840,7 @@ impl OnlineSource {
                 "too few content samples to ask a key service with; skipping the online source"
             );
             return Ok(Vec::new());
-        };
+        }
         tracing::info!(
             target: "freemkv::keysource",
             phase = "keyserver_request",
@@ -961,7 +970,7 @@ impl Endpoint {
                     target: "freemkv::keysource",
                     phase = "keyserver_request",
                     path,
-                    error_code = err.code(),
+                    error = %err,
                     "the key service's host was not found (DNS failure or timeout), so the \
                      service was not asked"
                 );
@@ -974,7 +983,7 @@ impl Endpoint {
                     target: "freemkv::keysource",
                     phase = "keyserver_request",
                     path,
-                    error_code = err.code(),
+                    error = %err,
                     "the key service's URL cannot be used, so the service was not asked (fix \
                      the URL)"
                 );
@@ -1023,7 +1032,7 @@ impl Endpoint {
 /// What the HTTP client made of one request. Every HTTP status is an `Ok`.
 type Sent = Result<ureq::http::Response<ureq::Body>, ureq::Error>;
 
-/// What a key service said to [`OnlineSource::test_connection`].
+/// What a key service said to [`OnlineSource::check_service`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyserverAnswer {
@@ -1129,7 +1138,7 @@ fn http_failure(code: u16) -> Error {
         phase = "keyserver_request",
         path = wire.path,
         http_status = code,
-        error_code = err.code(),
+        error = %err,
         elapsed_ms = wire.elapsed_ms(),
         "{}",
         match err {
@@ -1225,7 +1234,7 @@ fn send_failure(e: &ureq::Error) -> Error {
         target: "freemkv::keysource",
         phase = "keyserver_request",
         path = wire.path,
-        error_code = err.code(),
+        error = %err,
         cause = %failure_label(e),
         stage,
         sent_bytes = wire.sent,
@@ -1438,7 +1447,7 @@ fn interpret_host_cert(sent: Sent) -> Result<Option<HostCert>, Error> {
                 tracing::warn!(
                     target: "freemkv::keysource",
                     phase = "keyserver_hostcert",
-                    error_code = err.code(),
+                    error = %err,
                     "the key service's answer holds no readable host certificate"
                 );
                 return Err(err);
@@ -1493,7 +1502,7 @@ impl OnlineSource {
         let key = (self.service.base_url.clone(), self.service.secret.clone());
         let deadline = Instant::now() + limit;
         loop {
-            halt.check()?;
+            halt::check(halt)?;
             let (flight, request) = match cert_turn(&key, self.utc_day) {
                 CertTurn::Known(cert) => return Ok(cert),
                 CertTurn::Wait(flight, request) => (flight, request),
@@ -1545,18 +1554,9 @@ impl KeySource for OnlineSource {
         "online"
     }
 
-    fn host_certs(&self, mkb: Option<u32>) -> Vec<HostCert> {
-        // With no token there is no Stop to report.
-        self.host_certs_with_halt(mkb, None).unwrap_or_default()
-    }
-
     // The service's one certificate, asked for at most once per session. Only a Stop is an
     // error, and a disc's key lookup learns nothing from it: no verdict is recorded.
-    fn host_certs_with_halt(
-        &self,
-        _mkb: Option<u32>,
-        halt: Option<&Halt>,
-    ) -> Result<Vec<HostCert>, Error> {
+    fn host_certs(&self, halt: Option<&Halt>) -> Result<Vec<HostCert>, Error> {
         let halt = halt.cloned().unwrap_or_default();
         let cert = self.host_cert_within(&halt, HOST_CERT_WAIT)?;
         Ok(cert.into_iter().collect())

@@ -1,10 +1,10 @@
-//! Pluggable AACS key sources for libfreemkv.
-//!
-//! libfreemkv owns the AACS crypto; this crate provides [`KeySource`] impls that look a disc up
-//! and drive the boil-down primitives to terminal Unit Keys: [`KeydbSource`] (local
-//! `keydb.cfg`) and [`OnlineSource`] (remote key service). Applications choose and order
-//! sources and hand them to libfreemkv's `keys::KeyRing`, which acquires the keys.
+//! Where the Unit Keys of an AACS disc come from: [`KeydbSource`] is a local `keydb.cfg`, and
+//! [`OnlineSource`] a key service. Both are a [`source::KeySource`]. An application chooses and
+//! orders its sources.
 
+mod bridge;
+mod error;
+mod halt;
 mod keydb;
 /// The `keydb.cfg` parser (`KeyDb`, `DiscEntry`, …). Public: parsing the keydb
 /// is not secret — freemkv uses it, and so do tools that build a disc registry
@@ -13,25 +13,34 @@ pub mod keydb_format;
 mod keydb_index;
 mod online;
 mod paths;
+pub mod source;
 #[cfg(test)]
 #[path = "fixtures_tests.rs"]
 mod test_fixtures;
 
+pub use error::Error;
 pub use keydb::{KeydbSource, UpdateResult};
 pub use keydb_format::{DiscEntry, KeyDb};
 #[cfg(feature = "test-hooks")]
 pub use online::set_last_decode_reachability;
 pub use online::{
     DecodeReachability, KeyserverAnswer, KeyserverUrlRejection, OnlineSource,
-    check_keyserver_url_static, clean_pasted, take_last_decode_reachability,
+    check_keyserver_url_static, clean_pasted, is_blocked_ip, take_last_decode_reachability,
     validate_keyserver_url,
 };
 pub use paths::{default_keydb_path, existing_keydb_path};
 
-// The source-side types, so that an app needs only this crate for them.
+// libfreemkv's own trait, until its users have changed to the one of `source` (see `bridge`).
 pub use libfreemkv::KeySource;
 pub use libfreemkv::aacs::types::UnitKey;
 pub use libfreemkv::keysource::ResolveCtx;
+
+// The crate `aacs`. Naming it needs a patch line in every program that uses this crate, so it
+// comes through libfreemkv for as long as libfreemkv is needed anyway.
+mod aacs {
+    pub(crate) use libfreemkv::aacs::{derive, inf, types};
+    pub(crate) use libfreemkv::hex;
+}
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -46,5 +55,5 @@ fn exact_hex<const N: usize>(digits: &str) -> Option<[u8; N]> {
     if digits.len() != 2 * N {
         return None;
     }
-    libfreemkv::hex::parse_hex_fixed(digits)
+    aacs::hex::parse_hex_fixed(digits)
 }

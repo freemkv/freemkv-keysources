@@ -1,7 +1,7 @@
 //! `keydb.cfg` key source (source #1).
 //!
 //! Parses a local `keydb.cfg`, looks the disc up by hash, and derives the disc's terminal
-//! **Unit Keys** by composing libfreemkv's raw `aacs::derive` primitives — never
+//! **Unit Keys** by composing the `derive` functions of the crate `aacs`, never
 //! re-implementing AES. The path mirrors the OLD candidate order EXACTLY, cheapest-first:
 //! per-disc Unit Keys, then VUK, then a Media Key (stored / PK pool / DK pool) via
 //! `derive_vuk`.
@@ -13,20 +13,17 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
 use std::time::{Duration, SystemTime};
 
-use libfreemkv::aacs::derive::{
+use crate::aacs::derive::{
     decrypt_unit_key, derive_media_key_from_dk, derive_media_key_from_pk, derive_vuk,
 };
-use libfreemkv::aacs::trace::{KeyNode, MatchedEntry};
-use libfreemkv::aacs::types::{DeviceKey, HostCert, UnitKey, Vid};
-use libfreemkv::halt::{Recv, WAIT_SLICE};
-use libfreemkv::keysource::{ResolveCtx, UnitKeyResolution};
-use libfreemkv::{Error, Halt, KeySource};
-
+use crate::aacs::types::{DeviceKey, HostCert, UnitKey, Vid};
+use crate::halt::{self, WAIT_SLICE};
 use crate::keydb_format::{
     DiscEntry, KeyDb, MAX_KEYDB_BYTES, ParseStats, is_parseable_entry_line, rank_host_certs,
 };
 use crate::keydb_index::{KeydbIndex, Lookup};
-use crate::lock;
+use crate::source::{Halt, KeySource, MatchedEntry, Miss, ResolveCtx, UnitKeyResolution};
+use crate::{Error, lock};
 
 /// Result of a KEYDB save/update -- path written, entry count, and byte size.
 #[derive(Debug)]
@@ -177,7 +174,7 @@ impl StreamRead {
                     .map_err(|(kind, reason)| std::io::Error::new(kind, reason));
             }
             outcome = match halt {
-                Some(halt) if halt.is_cancelled() => return Err(Error::Halted.into()),
+                Some(halt) if halt::is_set(halt) => return Err(Error::Halted.into()),
                 Some(_) => {
                     self.finished
                         .wait_timeout(outcome, WAIT_SLICE)
@@ -297,7 +294,7 @@ impl KeydbSource {
     ///
     /// The registry is keyed by the path exactly as given (no canonicalisation) and holds
     /// each source for the process lifetime. Every lookup of a regular file still re-checks
-    /// it, and [`Self::save`] / [`Self::update`] through any source for the path drop the
+    /// it, and [`Self::write`] / [`Self::update`] through any source for the path drop the
     /// shared cache; a pipe or FIFO is read once. Use it for lookups (per-acquire key
     /// sources, scan-time host certs); writers can keep using [`Self::new`].
     pub fn shared(path: impl Into<PathBuf>) -> Self {
@@ -386,13 +383,8 @@ impl KeydbSource {
         std::thread::Builder::new()
             .name("keysource-keydb".into())
             .spawn(move || tx.send(read(&source, Some(&stop))))?;
-        match halt
-            .recv_timeout(&rx, Duration::MAX)
-            .map_err(|_| Error::Halted)?
-        {
-            Recv::Item(answer) => answer,
-            _ => Err(std::io::Error::other("the keydb reader panicked")),
-        }
+        halt::recv(halt, &rx)?
+            .unwrap_or_else(|| Err(std::io::Error::other("the keydb reader panicked")))
     }
 
     // The keydb index, from cache when unchanged (errors mirror KeyDb::load), plus the open
@@ -507,7 +499,8 @@ impl KeydbSource {
     // else is logged with its reason (io errors never carry row text) and surfaced as an
     // error, not silently reported as "no key". A Stop is not a failure of the keydb.
     fn load_failure(&self, e: &std::io::Error) -> Option<Error> {
-        if libfreemkv::error::is_halt(e) {
+        let ours = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
+        if ours == Some(&Error::Halted) {
             return Some(Error::Halted);
         }
         match e.kind() {
@@ -542,7 +535,7 @@ impl KeydbSource {
     /// (decompression-bomb guard); it is written by sibling temp, fsync, rename and
     /// parent-folder fsync. Existing sibling files are left alone, including old temporaries
     /// that may still belong to another writer.
-    pub fn save(&self, bytes: &[u8]) -> Result<UpdateResult, Error> {
+    pub fn write(&self, bytes: &[u8]) -> Result<UpdateResult, Error> {
         let text = if bytes.starts_with(b"PK\x03\x04") {
             extract_zip(bytes)?
         } else if bytes.starts_with(&[0x1f, 0x8b]) {
@@ -586,15 +579,15 @@ impl KeydbSource {
     /// The transport is INJECTED: this crate stays transport-agnostic on the
     /// update path so the application supplies its own TLS / SSRF-guarded fetch
     /// (the `freemkv` CLI passes its `keydb_fetch::fetch`). `fetch` returns the
-    /// raw response body (plain text, `.zip`, or `.gz`); [`save`](Self::save)
-    /// does the verify + atomic write.
-    pub fn update(
+    /// raw response body (plain text, `.zip`, or `.gz`); [`write`](Self::write)
+    /// does the verify + atomic write. Its error is the caller's own.
+    pub fn update<E: From<Error>>(
         &self,
-        fetch: impl Fn(&str) -> Result<Vec<u8>, Error>,
+        fetch: impl Fn(&str) -> Result<Vec<u8>, E>,
         url: &str,
-    ) -> Result<UpdateResult, Error> {
+    ) -> Result<UpdateResult, E> {
         let bytes = fetch(url)?;
-        self.save(&bytes)
+        Ok(self.write(&bytes)?)
     }
 
     // `resolve_entry` over a whole parsed `KeyDb` (a streamed keydb, and the unit tests).
@@ -633,7 +626,7 @@ impl KeydbSource {
 
         // An HD DVD row numbers its keys by VTKF slot, while `UnitKey::idx` is the position
         // among the filled slots. A row naming an empty slot is not numbered that way.
-        let slots: Vec<u32> = libfreemkv::aacs::inf::parse_vtkf(ctx.unit_key_ro())
+        let slots: Vec<u32> = crate::aacs::inf::parse_vtkf(ctx.unit_key_ro())
             .map(|f| f.encrypted_keys.iter().map(|k| k.0).collect())
             .unwrap_or_default();
         let position = |num: u32| slots.iter().position(|s| *s == num);
@@ -660,19 +653,11 @@ impl KeydbSource {
         // The disc's encrypted title keys (from Unit_Key_RO.inf). Empty when
         // the scan captured none, in which case only the stored list (1)
         // contributes.
-        let enc_title_keys = ctx.enc_title_keys().unwrap_or_else(|e| {
-            tracing::warn!(
-                target: "freemkv::keysource",
-                error = %e,
-                "keydb: disc encrypted title keys unreadable; deriving without them"
-            );
-            &[]
-        });
+        let enc_title_keys = ctx.enc_title_keys();
         let vid = ctx.vid().or_else(|| entry.vid.map(Vid));
 
-        // Why the keyless derivation could not finish, for the trace's miss
-        // path. `None` once any key lands (or when there was no material to try).
-        let mut miss_reason: Option<KeyNode> = None;
+        // Why the derivation could not finish. `None` when it did, or when there was nothing to try.
+        let mut miss = None;
 
         if !enc_title_keys.is_empty() {
             let mut boil = |vuk: &[u8; 16]| keys.extend(uks_from_vuk(vuk, enc_title_keys));
@@ -684,15 +669,7 @@ impl KeydbSource {
                     boil(&derive_vuk(&mk, &vid.0));
                 }
             } else {
-                let mkb = ctx.mkb().unwrap_or_else(|e| {
-                    // PK/DK derivation may then find no Media Key.
-                    tracing::warn!(
-                        target: "freemkv::keysource",
-                        error = %e,
-                        "keydb: disc MKB unreadable; media-key derivation may fail"
-                    );
-                    &[]
-                });
+                let mkb = ctx.mkb();
                 // The DK pool is the real Subset-Difference MKB walk.
                 let mk = entry
                     .media_key
@@ -701,8 +678,8 @@ impl KeydbSource {
                 match (mk, vid) {
                     (Some(mk), Some(vid)) => boil(&derive_vuk(&mk, &vid.0)),
                     // De-conflate the two reasons so the trace can say WHICH.
-                    (Some(_), None) => miss_reason = Some(KeyNode::NoVid),
-                    (None, _) => miss_reason = Some(KeyNode::NoDerivableKey),
+                    (Some(_), None) => miss = Some(Miss::NoVid),
+                    (None, _) => miss = Some(Miss::NoDerivableKey),
                 }
             }
         }
@@ -723,18 +700,13 @@ impl KeydbSource {
             vid_available: vid.is_some(),
         };
 
-        // On a match with no key: carry the specific reason if we have one, else
-        // leave it empty for the library to render a bare `NoDerivableKey`.
         // KU J23: `NoVid` stays beside partial keys (the VID would derive the rest).
-        let miss_path = match miss_reason {
-            Some(n) if keys.is_empty() || n == KeyNode::NoVid => vec![n],
-            _ => Vec::new(),
-        };
+        let miss = miss.filter(|&m| keys.is_empty() || m == Miss::NoVid);
 
         UnitKeyResolution {
             keys,
             matched: true,
-            miss_path,
+            miss,
             matched_entry: Some(shape),
             store_entries: Some(entries_loaded),
         }
@@ -869,6 +841,40 @@ fn open_temp(tmp: &Path) -> std::io::Result<std::fs::File> {
     options.open(tmp)
 }
 
+/// The longest a save waits for its bytes to reach the disk, a slow network folder included.
+const SYNC_LIMIT: Duration = Duration::from_secs(270);
+
+#[cfg(not(target_os = "macos"))]
+fn sync(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
+// `sync_all` is F_FULLFSYNC here, which a network folder can lack: a plain flush then.
+#[cfg(target_os = "macos")]
+fn sync(file: &std::fs::File) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    let lacking = [Errno::NOTSUP, Errno::NODEV, Errno::NOTTY];
+    match file.sync_all() {
+        Err(e) if Errno::from_io_error(&e).is_some_and(|e| lacking.contains(&e)) => {
+            Ok(rustix::fs::fsync(file)?)
+        }
+        synced => synced,
+    }
+}
+
+// `work` on a thread of its own: a folder that does not answer holds the caller for `limit` only.
+fn within(
+    limit: Duration,
+    work: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("keysource-sync".into())
+        .spawn(move || tx.send(work()))?;
+    rx.recv_timeout(limit)
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
 fn write_atomic_finish(
     path: &Path,
     text: &str,
@@ -877,7 +883,8 @@ fn write_atomic_finish(
 ) -> Result<(), Error> {
     let written = f
         .write_all(text.as_bytes())
-        .and_then(|()| libfreemkv::io::durable_sync_file(&f, None, |_, _| {}));
+        .and_then(|()| f.try_clone())
+        .and_then(|f| within(SYNC_LIMIT, move || sync(&f)));
     drop(f);
     let replaced = match written {
         Ok(()) => {
@@ -891,7 +898,7 @@ fn write_atomic_finish(
     })?;
     // Durably commit the new dirent (ext2, some NFS can lose it after a crash); best-effort,
     // no-op on Windows. `temp_dir_of`, not `parent()`: a bare relative name has parent "".
-    libfreemkv::io::fsync::dir(temp_dir_of(path));
+    let _ = std::fs::File::open(temp_dir_of(path)).and_then(|dir| sync(&dir));
     Ok(())
 }
 
@@ -913,19 +920,10 @@ impl KeySource for KeydbSource {
             })
     }
 
-    fn host_certs(&self, mkb: Option<u32>) -> Vec<HostCert> {
-        // With no token there is no Stop to report.
-        self.host_certs_with_halt(mkb, None).unwrap_or_default()
-    }
-
     // Every host cert in the keydb, best first; a Stop ends the wait for the file as `Halted`.
-    // `mkb` is ignored: cert selection takes no disc input. A keydb that cannot be used is
-    // logged, never invisible, and yields no certificate; only a Stop is an error.
-    fn host_certs_with_halt(
-        &self,
-        _mkb: Option<u32>,
-        halt: Option<&Halt>,
-    ) -> Result<Vec<HostCert>, Error> {
+    // A keydb that cannot be used is logged, never invisible, and yields no certificate; only a
+    // Stop is an error.
+    fn host_certs(&self, halt: Option<&Halt>) -> Result<Vec<HostCert>, Error> {
         let certs = self.stoppable(halt, |source, halt| {
             Ok(match source.stream_db(halt)? {
                 Some(db) => rank_host_certs(&db.host_certs),

@@ -452,7 +452,7 @@ fn load_counted_reads_the_handle_not_the_path() {
 
 // ── Debug redaction: key material must never reach a log or a panic ────
 
-// Catches a derived `Debug` on our types, and on libfreemkv's that they hold. Every key byte
+// Catches a derived `Debug` on our types, and on those of `aacs` that they hold. Every key byte
 // is 0x5A, and none may show in hex, in decimal or in a byte array.
 #[test]
 fn debug_output_holds_no_key_bytes() {
@@ -538,7 +538,7 @@ fn a_real_keydb_loads_whole_and_its_export_is_stable() {
         .filter(|e| !e.unit_keys.is_empty())
         .find_map(|e| Some((e, e.media_key?, e.vid?, e.vuk?)))
         .expect("a disc with MK, VID, VUK and Unit Keys");
-    assert_eq!(libfreemkv::aacs::derive::derive_vuk(&mk, &vid), vuk);
+    assert_eq!(crate::aacs::derive::derive_vuk(&mk, &vid), vuk);
     let found = db.find_disc(&entry.disc_hash).expect("its own hash");
     assert_eq!(found.vuk, Some(vuk));
 }

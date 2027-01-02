@@ -1,6 +1,5 @@
 use super::*;
 use crate::test_fixtures::{hc_row, key, log_of, scratch};
-use libfreemkv::error::{E_KEYDB_INVALID, E_KEYDB_LOAD};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -24,14 +23,14 @@ impl ResolveCtx for Disc {
     fn vid(&self) -> Option<Vid> {
         self.vid
     }
-    fn mkb(&self) -> Result<&[u8], Error> {
-        Ok(&self.mkb)
+    fn mkb(&self) -> &[u8] {
+        &self.mkb
     }
-    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-        Ok(&self.enc_title_keys)
+    fn enc_title_keys(&self) -> &[[u8; 16]] {
+        &self.enc_title_keys
     }
-    fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
-        Ok(Vec::new())
+    fn samples(&self, _n: usize) -> Vec<Vec<u8>> {
+        Vec::new()
     }
     fn unit_key_ro(&self) -> &[u8] {
         &self.unit_key_ro
@@ -227,7 +226,7 @@ fn a_row_gives_the_union_of_its_unit_keys_vuk_and_media_key() {
     ] {
         let got = resolve(entry, &disc);
         assert_eq!(got.keys, want, "{case}");
-        assert!(got.miss_path.is_empty(), "{case}");
+        assert_eq!(got.miss, None, "{case}");
     }
 }
 
@@ -247,14 +246,14 @@ fn a_matched_disc_says_why_it_has_no_key_or_not_all() {
     };
     let vid = Some(Vid([0x66; 16]));
     for (entry, enc, vid, keys, why) in [
-        (with_mk(vec![]), 1, None, 0, vec![KeyNode::NoVid]),
+        (with_mk(vec![]), 1, None, 0, Some(Miss::NoVid)),
         // KU J23: beside stored keys too, as the VID would give the rest.
-        (with_mk(stored), 2, None, 1, vec![KeyNode::NoVid]),
-        (entry(), 1, vid, 0, vec![KeyNode::NoDerivableKey]),
-        (only_stored.clone(), 1, vid, 1, vec![]),
+        (with_mk(stored), 2, None, 1, Some(Miss::NoVid)),
+        (entry(), 1, vid, 0, Some(Miss::NoDerivableKey)),
+        (only_stored.clone(), 1, vid, 1, None),
         // Nothing to derive: no reason of its own.
-        (entry(), 0, None, 0, vec![]),
-        (only_stored, 0, None, 1, vec![]),
+        (entry(), 0, None, 0, None),
+        (only_stored, 0, None, 1, None),
     ] {
         let shape = MatchedEntry {
             has_vuk: false,
@@ -273,7 +272,7 @@ fn a_matched_disc_says_why_it_has_no_key_or_not_all() {
         let got = resolve(entry, &disc);
         assert!(got.matched, "{shape:?}");
         assert_eq!(got.keys.len(), keys, "{shape:?}");
-        assert_eq!(got.miss_path, why, "{shape:?}");
+        assert_eq!(got.miss, why, "{shape:?}");
         assert_eq!(got.store_entries, Some(1));
         assert_eq!(got.matched_entry, Some(shape));
     }
@@ -343,7 +342,7 @@ fn a_lookup_in_a_file_tells_a_match_from_a_miss() {
     }
     let hash = "0xffff";
     let missed = src.resolve_unit_keys(&Disc { hash, ..disc() }).unwrap();
-    assert!(!missed.matched && missed.keys.is_empty() && missed.miss_path.is_empty());
+    assert!(!missed.matched && missed.keys.is_empty() && missed.miss.is_none());
     assert!(missed.matched_entry.is_none());
     assert_eq!(missed.store_entries, Some(3), "named in the verdict");
 }
@@ -364,7 +363,7 @@ fn what_a_keydb_source_says_of_itself() {
 /// Best first with no disc input: those without a note in file order, then revoked ones by
 /// latest revocation.
 #[test]
-fn host_certs_come_best_first_whatever_the_mkb() {
+fn host_certs_come_best_first() {
     let text = [
         hc_row("HC", 0x68, " ; Revoked in MKBv68"),
         hc_row("HC", 0xA1, ""),
@@ -372,11 +371,9 @@ fn host_certs_come_best_first_whatever_the_mkb() {
         hc_row("HC", 0xB2, ""),
     ];
     let src = KeydbSource::new(fresh("ranked", text.concat()));
-    for mkb in [None, Some(70), Some(99)] {
-        let certs = src.host_certs(mkb);
-        let order: Vec<u8> = certs.iter().map(|c| c.certificate[0]).collect();
-        assert_eq!(order, [0xA1, 0xB2, 0x72, 0x68], "{mkb:?}");
-    }
+    let certs = src.host_certs(None).unwrap();
+    let order: Vec<u8> = certs.iter().map(|c| c.certificate[0]).collect();
+    assert_eq!(order, [0xA1, 0xB2, 0x72, 0x68]);
 }
 
 // ── A keydb that is missing or cannot be used ──────────────────────────
@@ -388,28 +385,30 @@ fn a_keydb_that_cannot_be_used_is_an_error_and_a_missing_one_is_a_miss() {
     let not_utf8 = fresh("unusable", [0xff, 0xfe, b'\n']);
     let folder = scratch("unusable");
     let missing = folder.join("absent.cfg");
+    let path = folder.display().to_string();
     for (path, want, reason) in [
         (
             not_utf8,
-            Err(E_KEYDB_INVALID),
+            Err(Error::KeydbInvalid),
             "error=keydb.cfg is not valid UTF-8",
         ),
-        (folder, Err(E_KEYDB_LOAD), "os error"),
+        (folder, Err(Error::KeydbLoad { path }), "os error"),
         (missing, Ok(false), ""),
     ] {
         let src = KeydbSource::new(&path);
         let log = log_of(|| {
             let got = src.resolve_unit_keys(&disc()).map(|r| r.matched);
-            assert_eq!(got.map_err(|e| e.code()), want, "{path:?}");
+            assert_eq!(got, want, "{path:?}");
         });
         assert!(log.contains(reason), "{path:?}: {log}");
         assert_eq!(log.is_empty(), want.is_ok(), "{path:?}: {log}");
         let got = src.get_unit_keys(&disc()).map(|keys| !keys.is_empty());
-        assert_eq!(got.map_err(|e| e.code()), want, "{path:?}");
+        assert_eq!(got, want, "{path:?}");
 
-        assert!(src.host_certs(None).is_empty(), "{path:?}");
-        let certs = src.host_certs_with_halt(None, Some(&Halt::new()));
-        assert!(certs.expect("not a Stop").is_empty(), "{path:?}");
+        for halt in [None, Some(&Halt::default())] {
+            let certs = src.host_certs(halt);
+            assert!(certs.expect("not a Stop").is_empty(), "{path:?}");
+        }
     }
     let denied = std::io::ErrorKind::PermissionDenied.into();
     let verdict = KeydbSource::new("keydb.cfg").load_failure(&denied);
@@ -458,7 +457,7 @@ fn an_unchanged_keydb_is_parsed_once_and_warns_at_every_lookup() {
         for _ in 0..3 {
             assert_eq!(keys(&src), unit(1));
         }
-        src.host_certs(None);
+        assert!(src.host_certs(None).is_ok());
         assert_eq!(src.parse_count(), 1);
         assert_eq!(src.warning_count(), warnings);
     }
@@ -571,7 +570,7 @@ fn a_save_is_seen_by_the_source_itself_and_by_the_shared_one() {
     ]) {
         keys(reader);
         assert!(cached(reader));
-        writer.save(row(new).as_bytes()).unwrap();
+        writer.write(row(new).as_bytes()).unwrap();
         assert!(!cached(reader));
         age(&path);
         assert_eq!(keys(reader), unit(new));
@@ -623,7 +622,7 @@ fn save_writes_the_keydb_it_is_given_in_any_packing_to_its_own_path() {
         ("cp437", cp437, 1, &text),
     ] {
         let path = scratch("save").join("nested/mykeys.cfg");
-        let result = KeydbSource::new(&path).save(&given).expect(case);
+        let result = KeydbSource::new(&path).write(&given).expect(case);
         assert_eq!(result.path, path, "{case}");
         assert_eq!(result.entries, entries, "{case}");
         assert_eq!(result.bytes, saved.len(), "{case}");
@@ -648,7 +647,7 @@ fn save_refuses_what_holds_no_keydb_and_writes_nothing() {
         ("truncated zip", b"PK\x03\x04 no real zip".to_vec(), true),
     ] {
         let path = scratch("save-refused").join("keydb.cfg");
-        let refused = KeydbSource::new(&path).save(&given).expect_err(case);
+        let refused = KeydbSource::new(&path).write(&given).expect_err(case);
         let invalid = matches!(refused, Error::KeydbInvalid);
         let parse = matches!(refused, Error::KeydbParse);
         assert!(invalid || packed && parse, "{case}: {refused:?}");
@@ -660,14 +659,26 @@ fn save_refuses_what_holds_no_keydb_and_writes_nothing() {
 fn update_saves_what_the_callers_fetch_gives() {
     let path = scratch("update").join("keydb.cfg");
     let src = KeydbSource::new(&path);
-    let host = || "keydb.test".to_string();
-    let failed = src.update(|_| Err(Error::KeydbConnect { host: host() }), "http://x/");
-    assert!(matches!(failed, Err(Error::KeydbConnect { .. })));
+    /// The caller's own error.
+    #[derive(Debug, PartialEq)]
+    enum Mine {
+        NoAnswer,
+        Keydb(Error),
+    }
+    impl From<Error> for Mine {
+        fn from(e: Error) -> Self {
+            Mine::Keydb(e)
+        }
+    }
+    let failed = src.update(|_| Err(Mine::NoAnswer), "http://x/");
+    assert_eq!(failed.unwrap_err(), Mine::NoAnswer);
+    let empty = src.update(|_| Ok::<_, Mine>(Vec::new()), "http://x/");
+    assert_eq!(empty.unwrap_err(), Mine::Keydb(Error::KeydbInvalid));
     assert!(!path.exists(), "a failed fetch writes nothing");
 
     let fetch = |url: &str| {
         assert_eq!(url, "http://keydb.test/keydb.zip");
-        Ok(row(1).into_bytes())
+        Ok::<_, Error>(row(1).into_bytes())
     };
     let result = src.update(fetch, "http://keydb.test/keydb.zip").unwrap();
     assert_eq!((result.path, result.entries), (path, 1));
@@ -829,6 +840,23 @@ fn a_write_that_fails_changes_nothing() {
 }
 
 #[test]
+fn a_folder_that_does_not_answer_ends_the_save_at_its_limit() {
+    let (release, answer) = mpsc::channel::<()>();
+    let start = Instant::now();
+    let silent = within(Duration::from_millis(50), move || {
+        let _ = answer.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    });
+    assert_eq!(silent.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    drop(release);
+
+    let failed = within(SYNC_LIMIT, || Err(std::io::ErrorKind::StorageFull.into()));
+    assert_eq!(failed.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+    assert!(within(SYNC_LIMIT, || Ok(())).is_ok());
+}
+
+#[test]
 fn the_paths_of_a_write() {
     // Each part that makes the name unique is in it.
     let temporary = temp_path(Path::new("keydb.cfg"), 42, 1234567890123456789, 7);
@@ -877,11 +905,11 @@ fn bounded<T: Send + 'static>(
 
 // A token that is cancelled in a moment.
 fn stopping() -> Halt {
-    let halt = Halt::new();
+    let halt = Halt::default();
     let stop = halt.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
-        stop.cancel();
+        stop.store(true, Ordering::Release);
     });
     halt
 }
@@ -902,7 +930,7 @@ fn a_fifo_keydb_is_read_once_and_answers_every_lookup() {
     let hash = "0xccdd";
     let miss = bounded(&src, move |src| src.get_unit_keys(&Disc { hash, ..disc() }));
     assert!(miss.expect("a miss is not a failure").is_empty());
-    assert_eq!(bounded(&src, |src| src.host_certs(None)).len(), 1);
+    assert_eq!(bounded(&src, |src| src.host_certs(None)).unwrap().len(), 1);
     assert_eq!(src.parse_count(), 1);
 }
 
@@ -934,17 +962,13 @@ fn a_stop_ends_the_wait_for_a_stream_and_the_read_goes_on() {
     };
     let stopped = bounded(&src, stopped_lookup);
     assert!(matches!(stopped, Err(Error::Halted)));
-    let stopped = bounded(&src, |src| {
-        src.host_certs_with_halt(None, Some(&stopping()))
-    });
+    let stopped = bounded(&src, |src| src.host_certs(Some(&stopping())));
     assert!(matches!(stopped, Err(Error::Halted)));
 
     feed(&path, hc_row("HC", 1, "") + &row(1));
     assert_eq!(bounded(&src, |_| waiting.join()).unwrap(), unit(1));
     assert_eq!(bounded(&src, keys), unit(1));
-    let certs = bounded(&src, |src| {
-        src.host_certs_with_halt(None, Some(&Halt::new()))
-    });
+    let certs = bounded(&src, |src| src.host_certs(Some(&Halt::default())));
     assert_eq!(certs.expect("not stopped").len(), 1);
     assert_eq!(src.parse_count(), 1);
 }
@@ -996,7 +1020,7 @@ fn a_save_over_a_fifo_drops_what_was_read_from_it() {
     let path = fifo_keydb(row(1));
     let shared = KeydbSource::shared(&path);
     assert_eq!(bounded(&shared, keys), unit(1));
-    KeydbSource::new(&path).save(row(2).as_bytes()).unwrap();
+    KeydbSource::new(&path).write(row(2).as_bytes()).unwrap();
     assert!(lock(&shared.inner.stream).is_none());
     assert_eq!(bounded(&shared, keys), unit(2));
 }
@@ -1016,14 +1040,14 @@ fn a_stop_ends_the_wait_for_a_file_on_a_dead_share() {
     }));
     let t = Instant::now();
     assert!(matches!(stopped_lookup(&src), Err(Error::Halted)));
-    let certs = src.host_certs_with_halt(None, Some(&stopping()));
+    let certs = src.host_certs(Some(&stopping()));
     assert!(matches!(certs, Err(Error::Halted)));
     assert!(t.elapsed().as_secs() < 3, "{:?}", t.elapsed());
 
     // The share is back: the next lookup, under a live Stop token, answers.
     back.store(true, Ordering::SeqCst);
     let live = Disc {
-        halt: Some(Halt::new()),
+        halt: Some(Halt::default()),
         ..disc()
     };
     assert_eq!(src.get_unit_keys(&live).unwrap(), unit(1));

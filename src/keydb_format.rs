@@ -1,10 +1,10 @@
 //! AACS Key Database parsing — KEYDB.cfg format.
 //!
-//! The one parser, serialiser and set of row rules for the format. It started as a copy of
-//! libfreemkv's `aacs::keydb`, which is gone; there is no original to keep it in step with.
+//! The parser, serialiser and row rules of this crate. libfreemkv's libaacs layer has a small reader
+//! of its own, which finds the keys of one disc as libaacs does.
 //! [`crate::KeydbSource`] and its line index run the same row checks as [`KeyDb::parse`], so a
 //! change to which rows load belongs here. [`KeyDb::load`] returns a plain
-//! [`std::io::Result`], not libfreemkv's error type.
+//! [`std::io::Result`], not this crate's error.
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
@@ -13,10 +13,10 @@ use std::io::{self, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 
-use libfreemkv::aacs::types::{DeviceKey, HostCert};
-use libfreemkv::hex::{
+use crate::aacs::hex::{
     parse_hex_bytes, parse_hex_fixed, parse_hex_u8, parse_hex_u16, parse_hex_u32,
 };
+use crate::aacs::types::{DeviceKey, HostCert};
 
 /// A keydb per-disc unit key: the CPS-unit number paired with its 16-byte key.
 pub type NumberedUnitKey = (u32, [u8; 16]);
@@ -39,7 +39,7 @@ pub struct KeyDb {
     /// Processing keys (pre-computed media keys for specific MKB versions)
     pub processing_keys: Vec<[u8; 16]>,
     /// Host certificate + private key for SCSI authentication, paired with the
-    /// keydb's revocation metadata (libfreemkv's `HostCert` stays pure; the
+    /// keydb's revocation metadata (the `HostCert` of `aacs` stays pure; the
     /// `Revoked in MKBv<N>` annotation is tracked in this crate).
     pub host_certs: Vec<KeydbHostCert>,
     /// Per-disc VUK entries indexed by disc hash (hex lowercase).
@@ -82,13 +82,13 @@ impl fmt::Debug for DiscEntry {
 
 /// A keydb host certificate together with its revocation generation.
 ///
-/// libfreemkv's [`HostCert`] is intentionally crypto-pure and carries no
+/// The [`HostCert`] of `aacs` is intentionally crypto-pure and carries no
 /// revocation state; the keydb's `; Revoked in MKBv<N>` comment is parsed
 /// here and stored alongside the cert so callers can filter by MKB generation
 /// without modifying the library type.
 #[derive(Debug, Clone)]
 pub struct KeydbHostCert {
-    /// The pure libfreemkv host certificate + private key(s).
+    /// The host certificate + private key(s).
     pub cert: HostCert,
     /// The MKB generation at which this host cert was revoked, parsed from a
     /// `; Revoked in MKBv<N>` comment. `None` when the cert carries no such
