@@ -26,7 +26,10 @@ does all key derivation.
 
 It is not published on crates.io. Depend on it by git tag, like the other
 freemkv crates. Requires Rust 1.88 or later (`rust-version` in `Cargo.toml`).
-The optional `test-hooks` feature is for consumers' tests only.
+The optional features `test-hooks` and `http-on-loopback` are for tests only.
+
+If you write a key service, `cargo run --example mock-service` starts one that follows
+PROTOCOL.md, checks every request and says what a client sends.
 
 ## Development
 

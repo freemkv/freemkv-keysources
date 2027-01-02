@@ -131,6 +131,8 @@ jobs:
       # --all-targets so the test code is linted too, not just the library.
       - run: cargo +stable clippy --all-targets -- -D warnings
         working-directory: freemkv-keysources
+      - run: cargo +stable clippy --test mock_service --features http-on-loopback -- -D warnings
+        working-directory: freemkv-keysources
 
   test:
     needs: resolve-msrv
@@ -154,6 +156,10 @@ jobs:
         with:
           workspaces: freemkv-keysources
       - run: cargo test --tests
+        working-directory: freemkv-keysources
+      # The client against a key service that checks every request, with a disc that has more
+      # than 100 MB of BD+ files.
+      - run: cargo test --test mock_service --features http-on-loopback
         working-directory: freemkv-keysources
 
   # Dependency-audit gate. Mirrors the `test` job's sibling-checkout layout and
