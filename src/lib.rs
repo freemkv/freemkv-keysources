@@ -14,6 +14,7 @@ mod keydb_index;
 mod online;
 mod paths;
 #[cfg(test)]
+#[path = "fixtures_tests.rs"]
 mod test_fixtures;
 
 pub use keydb::{KeydbSource, UpdateResult};

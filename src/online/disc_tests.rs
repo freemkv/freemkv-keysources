@@ -118,17 +118,13 @@ fn the_client_sends_the_examples_and_reads_the_example_answers() {
         ),
     ] {
         let disc = ExampleDisc::of(request, samples);
-        let (addr, seen) = key_service(move |r| match r.asked().split(' ').next() {
-            Some("POST") => (200, example!("disc-answer.json").into()),
-            Some("PUT") => (204, String::new()),
+        let (addr, seen) = key_service(move |r| match r.method() {
+            "POST" => (200, example!("disc-answer.json").into()),
+            "PUT" => (204, String::new()),
             _ => (200, answer.into()),
         });
-        let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-        let keys = match kind {
-            KeyKind::Unit => src.get_unit_keys(&disc),
-            KeyKind::Segment => src.get_fmts_indexes(&disc),
-        }
-        .expect("keys");
+        let src = source_at(host, addr);
+        let keys = keys_of(&src, kind, &disc).expect("keys");
 
         let sample_list = disc.samples(64).unwrap();
         assert_eq!(sample_list.len(), MIN_SAMPLE_UNITS);
@@ -143,7 +139,7 @@ fn the_client_sends_the_examples_and_reads_the_example_answers() {
         assert_eq!(keys.iter().map(|k| k.idx).collect::<Vec<_>>(), [0, 1]);
 
         // What `later` names comes too, after the answer.
-        let all = || seen.lock().unwrap().len() == 7;
+        let all = || count(&seen) == 7;
         assert!(
             eventually(Duration::from_secs(5), all),
             "{:?}",
@@ -153,7 +149,7 @@ fn the_client_sends_the_examples_and_reads_the_example_answers() {
         assert_eq!(order[0], "POST /v1/disc");
         assert_eq!(order[5], "GET /v1/disc/<id>/keys");
         assert_eq!(order[6], "PUT /v1/disc/<id>/bdplus");
-        let sent: Vec<Request> = seen.lock().unwrap().clone();
+        let sent: Vec<Request> = lock(&seen).clone();
         let json = |body: &[u8]| serde_json::from_slice::<serde_json::Value>(body).expect("JSON");
         assert_eq!(json(&sent[0].body), json(request.as_bytes()));
         for (name, want) in [
@@ -225,12 +221,12 @@ fn openapi_json_describes_what_the_client_sends_and_accepts() {
     let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("JSON");
 
     // The requests of one lookup, one connection test and one scan.
-    let (addr, seen) = key_service(|r| match r.asked().split(' ').next() {
-        Some("POST") => (200, example!("disc-answer.json").into()),
+    let (addr, seen) = key_service(|r| match r.method() {
+        "POST" => (200, example!("disc-answer.json").into()),
         _ => (404, String::new()),
     });
-    let src = cert_source("openapi.test", T_IDLE, move || Ok(vec![addr]));
-    assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
+    let src = cert_source("openapi.test", addr);
+    assert_eq!(ask(&src, &ctx_with_mkb(0)), Ok(0));
     let _ = src.test_connection();
     assert!(scan_cert(&src).is_none());
     let sent: BTreeSet<String> = asked(&seen)
@@ -330,23 +326,31 @@ fn openapi_json_describes_what_the_client_sends_and_accepts() {
 
 // ── What is sent, and when ─────────────────────────────────────────────
 
-// A service that needs `need`, would like `later`, and answers the request for the keys
-// with `keys`.
-fn service(
-    need: &'static [&'static str],
-    later: &'static [&'static str],
+type Names = &'static [&'static str];
+
+// A service that needs `need`, would like `later`, answers the request for the keys with
+// `keys`, and an upload, by its name, with `put`.
+fn service_that(
+    need: Names,
+    later: Names,
     keys: (u16, &'static str),
+    put: impl Fn(&str) -> u16 + Send + Sync + 'static,
 ) -> (SocketAddr, Seen) {
-    key_service(move |r| match r.asked().split(' ').next() {
-        Some("POST") => (200, opened(need, later)),
-        Some("PUT") => (204, String::new()),
+    key_service(move |r| match r.method() {
+        "POST" => (200, opened(need, later)),
+        "PUT" => (put(r.asked().rsplit('/').next().unwrap()), String::new()),
         _ => (keys.0, keys.1.into()),
     })
 }
 
+// One that takes each upload.
+fn service(need: Names, later: Names, keys: (u16, &'static str)) -> (SocketAddr, Seen) {
+    service_that(need, later, keys, |_| 204)
+}
+
 fn bodies_of(seen: &Seen, name: &str) -> Vec<Vec<u8>> {
     let put = format!("PUT /v1/disc/<id>/{name}");
-    let seen = seen.lock().unwrap();
+    let seen = lock(seen);
     let of_name = seen.iter().filter(|r| r.asked() == put);
     of_name.map(|r| r.body.clone()).collect()
 }
@@ -355,33 +359,9 @@ const KEYS: &str = r#"{"keys":[{"key":"00112233445566778899aabbccddeeff"}]}"#;
 
 #[test]
 fn only_what_the_service_needs_is_read_and_sent() {
-    struct SamplesOnly;
-    impl ResolveCtx for SamplesOnly {
-        fn disc_hash(&self) -> &str {
-            DISC_HASH
-        }
-        fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
-            panic!("the Volume ID was read")
-        }
-        fn mkb(&self) -> Result<&[u8], Error> {
-            panic!("the MKB was read")
-        }
-        fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-            panic!("the title keys were read")
-        }
-        fn samples(&self, n: usize) -> Result<Vec<Vec<u8>>, Error> {
-            Ok(vec![vec![0xc0; 6144]; n + 6])
-        }
-        fn unit_key_ro(&self) -> &[u8] {
-            panic!("the key file was read")
-        }
-        fn bdplus_files(&self) -> Result<Vec<DiscFile>, Error> {
-            panic!("the BD+ files were read")
-        }
-    }
     let (addr, seen) = service(&["samples"], &[], (200, KEYS));
-    let src = source_via("only-needed.test", T_IDLE, move || Ok(vec![addr]));
-    assert_eq!(src.get_unit_keys(&SamplesOnly).unwrap().len(), 1);
+    let src = source_at("only-needed.test", addr);
+    assert_eq!(ask(&src, &Unread(None)), Ok(1));
     assert_eq!(
         asked(&seen),
         [
@@ -398,12 +378,12 @@ fn only_what_the_service_needs_is_read_and_sent() {
 fn what_the_disc_does_not_have_and_an_unknown_name_get_an_empty_body() {
     let need = &["key_file", "mkb", "volume_id", "bdplus", "x-new_thing.2"];
     let (addr, seen) = service(need, &[], (200, KEYS));
-    let src = source_via("empty.test", T_IDLE, move || Ok(vec![addr]));
+    let src = source_at("empty.test", addr);
     let disc = GuardCtx {
         key_file: b"",
         ..Default::default()
     };
-    assert_eq!(src.get_unit_keys(&disc).unwrap().len(), 1);
+    assert_eq!(ask(&src, &disc), Ok(1));
     for name in need {
         assert_eq!(bodies_of(&seen, name), [Vec::<u8>::new()], "{name}");
     }
@@ -413,11 +393,11 @@ fn what_the_disc_does_not_have_and_an_unknown_name_get_an_empty_body() {
 fn every_request_carries_the_token_and_the_type_of_its_body() {
     for (host, token) in [("headers.test", "s3cr3t"), ("no-token.test", "")] {
         let (addr, seen) = service(&["samples", "mkb"], &[], (404, ""));
-        let mut src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-        src.secret = token.into();
-        assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
+        let mut src = source_at(host, addr);
+        src.service.secret = token.into();
+        assert_eq!(ask(&src, &ctx_with_mkb(0)), Ok(0));
         let _ = src.test_connection();
-        let seen = seen.lock().unwrap();
+        let seen = lock(&seen);
         assert_eq!(seen.len(), 5);
         for r in seen.iter() {
             let sent = |name| header_values(&r.head, name);
@@ -426,9 +406,9 @@ fn every_request_carries_the_token_and_the_type_of_its_body() {
                 "" => assert!(auth.is_empty(), "{}", r.head),
                 _ => assert_eq!(auth, ["Bearer s3cr3t"], "{}", r.head),
             }
-            match r.asked().split(' ').next() {
-                Some("POST") => assert_eq!(kind, ["application/json"]),
-                Some("PUT") => {
+            match r.method() {
+                "POST" => assert_eq!(kind, ["application/json"]),
+                "PUT" => {
                     assert_eq!(kind, ["application/octet-stream"]);
                     assert_eq!(sent("content-length").len(), 1, "an empty body too");
                 }
@@ -457,10 +437,10 @@ fn uploads_go_at_once_but_never_more_than_four() {
             false => (200, KEYS.into()),
         }
     });
-    let src = source_via("parallel.test", T_IDLE, move || Ok(vec![addr]));
-    assert_eq!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().len(), 1);
+    let src = source_at("parallel.test", addr);
+    assert_eq!(ask(&src, &ctx_with_mkb(0)), Ok(1));
     let most = most.load(Ordering::SeqCst);
-    assert!((2..=MAX_QUERY_WORKERS_PER_HOST).contains(&most), "{most}");
+    assert!((2..=MAX_THREADS_PER_HOST).contains(&most), "{most}");
 }
 
 // ── What an answer leads to ────────────────────────────────────────────
@@ -477,15 +457,14 @@ fn a_409_gets_what_is_missing_and_one_more_question() {
         ),
     ] {
         let asks = AtomicUsize::new(0);
-        let (addr, seen) = key_service(move |r| match r.asked().split(' ').next() {
-            Some("POST") => (200, opened(&["samples"], &[])),
-            Some("PUT") => (204, String::new()),
+        let (addr, seen) = key_service(move |r| match r.method() {
+            "POST" => (200, opened(&["samples"], &[])),
+            "PUT" => (204, String::new()),
             _ if asks.fetch_add(1, Ordering::SeqCst) == 0 => (409, r#"{"need":["mkb"]}"#.into()),
             _ => (second.0, second.1.into()),
         });
-        let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-        let got = src.get_unit_keys(&ctx_with_mkb(3));
-        assert_eq!(got.map(|k| k.len()).map_err(|e| e.code()), want, "{host}");
+        let src = source_at(host, addr);
+        assert_eq!(ask(&src, &ctx_with_mkb(3)), want, "{host}");
         assert_eq!(
             asked(&seen),
             [
@@ -506,7 +485,7 @@ fn a_409_gets_what_is_missing_and_one_more_question() {
 #[test]
 fn other_samples_of_the_same_disc_go_to_the_same_id_without_the_rest() {
     let (addr, seen) = service(&["samples", "mkb"], &[], (404, ""));
-    let src = source_via("other-half.test", T_IDLE, move || Ok(vec![addr]));
+    let src = source_at("other-half.test", addr);
     for samples in [8, 9] {
         let half = GuardCtx {
             samples,
@@ -521,17 +500,19 @@ fn other_samples_of_the_same_disc_go_to_the_same_id_without_the_rest() {
     assert_eq!(count("POST /v1/disc"), 1);
     assert_eq!(count("GET /v1/disc/<id>/keys"), 2);
     // Another type of key is another question.
-    assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
+    assert_eq!(ask(&src, &ctx_with_mkb(0)), Ok(0));
     assert_eq!(asked(&seen)[6], "POST /v1/disc");
 }
 
 #[test]
 fn after_a_failure_the_exchange_starts_anew() {
     let (addr, seen) = service(&["samples"], &[], (503, ""));
-    let src = source_via("anew.test", T_IDLE, move || Ok(vec![addr]));
+    let src = source_at("anew.test", addr);
     for _ in 0..2 {
-        let err = src.get_unit_keys(&ctx_with_mkb(0)).expect_err("a fault");
-        assert_eq!(err.code(), codes::E_KEY_SERVICE_SERVER_ERROR);
+        assert_eq!(
+            ask(&src, &ctx_with_mkb(0)),
+            Err(codes::E_KEY_SERVICE_SERVER_ERROR)
+        );
     }
     assert_eq!(asked(&seen)[3], "POST /v1/disc");
 }
@@ -548,41 +529,14 @@ fn an_upload_that_is_not_taken_is_no_failure_and_a_fault_is_one() {
         ),
         ("put200.test", 200, Err(codes::E_KEY_SERVICE_BAD_REPLY), 2),
     ] {
-        let (addr, seen) = key_service(move |r| match r.asked().split(' ').next() {
-            Some("POST") => (200, opened(&["samples"], &["bdplus"])),
-            Some("PUT") if r.asked().ends_with("samples") => (status, String::new()),
-            _ => (200, KEYS.into()),
-        });
-        let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-        let got = src.get_unit_keys(&ctx_with_mkb(0));
-        assert_eq!(got.map(|k| k.len()).map_err(|e| e.code()), want, "{host}");
+        let put = move |name: &str| if name == "samples" { status } else { 204 };
+        let (addr, seen) = service_that(&["samples"], &["bdplus"], (200, KEYS), put);
+        let src = source_at(host, addr);
+        assert_eq!(ask(&src, &ctx_with_mkb(0)), want, "{host}");
         let sent = asked(&seen);
         let first = sent.iter().filter(|a| !a.ends_with("bdplus")).count();
         assert_eq!(first, requests, "{host}");
     }
-}
-
-// The same status twice, and two different things to do for the user.
-#[test]
-fn a_refused_token_is_told_apart_from_a_disc_without_a_key() {
-    let (addr, seen) = key_service(|_| (404, String::new()));
-    let src = source_via("refused.test", T_IDLE, move || Ok(vec![addr]));
-    let err = src.get_unit_keys(&ctx_with_mkb(0)).expect_err("refused");
-    assert_eq!(err.code(), codes::E_KEY_SERVICE_UNAUTHORIZED);
-    assert_eq!(
-        take_last_decode_reachability(),
-        Some(DecodeReachability::Status(404))
-    );
-    assert!(!src.last_failure_was_transport());
-    assert_eq!(asked(&seen), ["POST /v1/disc"]);
-
-    let (addr, _) = service(&["samples"], &[], (404, ""));
-    let src = source_via("no-key.test", T_IDLE, move || Ok(vec![addr]));
-    assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
-    assert_eq!(
-        take_last_decode_reachability(),
-        Some(DecodeReachability::Status(200))
-    );
 }
 
 // The id and the names go into a path, so what the service made up is not trusted.
@@ -656,23 +610,8 @@ fn a_stop_ends_every_step_at_once() {
             _ => (204, String::new()),
         });
         let src = source_via(host, T_STOP_IDLE, move || Ok(vec![addr]));
-        let halt = Halt::new();
-        let canceller = {
-            let (halt, seen) = (halt.clone(), seen.clone());
-            std::thread::spawn(move || {
-                let there = || asked(&seen).iter().any(|a| a == silent);
-                assert!(eventually(Duration::from_secs(5), there), "{silent}");
-                halt.cancel();
-                Instant::now()
-            })
-        };
-        let out = src.query_with(KeyKind::Unit, &ctx_with_mkb(1), &halt);
-        let returned = Instant::now();
-        let cancelled = canceller.join().expect("canceller");
-        assert_eq!(out.expect_err("stopped").code(), codes::E_HALTED);
-        let took = returned.saturating_duration_since(cancelled);
-        assert!(took < Duration::from_secs(1), "{silent}: {took:?}");
-        assert_eq!(take_last_decode_reachability(), None, "{silent}");
+        let there = || asked(&seen).iter().any(|a| a == silent);
+        ask_and_stop(&src, ctx_with_mkb(1), there);
         assert!(bodies_of(&seen, "bdplus").is_empty(), "{silent}");
     }
 }
@@ -680,13 +619,12 @@ fn a_stop_ends_every_step_at_once() {
 #[test]
 fn a_stop_while_the_bdplus_files_are_read_is_a_stop() {
     let (addr, seen) = service(&["samples"], &["bdplus"], (200, KEYS));
-    let src = source_via("stop-read.test", T_IDLE, move || Ok(vec![addr]));
+    let src = source_at("stop-read.test", addr);
     let disc = GuardCtx {
         bdplus: || Err(Error::Halted),
         ..Default::default()
     };
-    let out = src.get_unit_keys(&disc);
-    assert_eq!(out.expect_err("stopped").code(), codes::E_HALTED);
+    assert_eq!(ask(&src, &disc), Err(codes::E_HALTED));
     assert!(bodies_of(&seen, "bdplus").is_empty());
 }
 
@@ -714,7 +652,7 @@ fn the_bdplus_files_are_sent_whatever_the_answer_was() {
         ("later-fault.test", (503, "")),
     ] {
         let (addr, seen) = service(&["samples"], &["bdplus"], keys);
-        let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
+        let src = source_at(host, addr);
         let _ = src.get_unit_keys(&bdplus_disc());
         let sent = || bodies_of(&seen, "bdplus").len() == 1;
         assert!(eventually(Duration::from_secs(5), sent), "{host}");
@@ -729,8 +667,8 @@ fn the_bdplus_files_are_sent_whatever_the_answer_was() {
 #[test]
 fn a_service_that_needs_the_bdplus_files_gets_them_before_the_question() {
     let (addr, seen) = service(&["bdplus"], &["bdplus"], (200, KEYS));
-    let src = source_via("need-bdplus.test", T_IDLE, move || Ok(vec![addr]));
-    assert_eq!(src.get_unit_keys(&bdplus_disc()).unwrap().len(), 1);
+    let src = source_at("need-bdplus.test", addr);
+    assert_eq!(ask(&src, &bdplus_disc()), Ok(1));
     assert_eq!(
         asked(&seen)[1..],
         ["PUT /v1/disc/<id>/bdplus", "GET /v1/disc/<id>/keys"]
@@ -740,20 +678,16 @@ fn a_service_that_needs_the_bdplus_files_gets_them_before_the_question() {
 
 #[test]
 fn nobody_waits_for_what_is_sent_afterwards() {
-    let (addr, seen) = key_service(|r| match r.asked().split(' ').next() {
-        Some("POST") => (200, opened(&["samples"], &["bdplus"])),
-        Some("PUT") if r.asked().ends_with("bdplus") => (0, String::new()),
-        Some("PUT") => (204, String::new()),
-        _ => (200, KEYS.into()),
-    });
+    let put = |name: &str| if name == "bdplus" { 0 } else { 204 };
+    let (addr, seen) = service_that(&["samples"], &["bdplus"], (200, KEYS), put);
     let src = source_via("no-wait.test", T_STOP_IDLE, move || Ok(vec![addr]));
     let start = Instant::now();
-    assert_eq!(src.get_unit_keys(&bdplus_disc()).unwrap().len(), 1);
+    assert_eq!(ask(&src, &bdplus_disc()), Ok(1));
     assert!(start.elapsed() < T_STOP_IDLE, "{:?}", start.elapsed());
     let hanging = || bodies_of(&seen, "bdplus").len() == 1;
     assert!(eventually(Duration::from_secs(5), hanging));
     // While it hangs, another lookup goes on.
-    assert_eq!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().len(), 1);
+    assert_eq!(ask(&src, &ctx_with_mkb(0)), Ok(1));
 }
 
 // A lookup of both types of key, and the rip after the scan with its own source, all are asked
@@ -762,8 +696,8 @@ fn nobody_waits_for_what_is_sent_afterwards() {
 fn the_bdplus_files_of_a_disc_are_read_and_sent_once() {
     let (addr, seen) = service(&["samples"], &["bdplus"], (404, ""));
     for _ in 0..2 {
-        let src = source_via("once.test", T_IDLE, move || Ok(vec![addr]));
-        assert!(src.get_unit_keys(&bdplus_disc()).unwrap().is_empty());
+        let src = source_at("once.test", addr);
+        assert_eq!(ask(&src, &bdplus_disc()), Ok(0));
         assert!(src.get_fmts_indexes(&bdplus_disc()).unwrap().is_empty());
     }
     let sent = || bodies_of(&seen, "bdplus").len();
@@ -774,15 +708,11 @@ fn the_bdplus_files_of_a_disc_are_read_and_sent_once() {
 
 #[test]
 fn bdplus_files_that_did_not_arrive_are_sent_by_a_later_scan() {
-    let (addr, seen) = key_service(|r| match r.asked().split(' ').next() {
-        Some("POST") => (200, opened(&["samples"], &["bdplus"])),
-        Some("PUT") if r.asked().ends_with("bdplus") => (503, String::new()),
-        Some("PUT") => (204, String::new()),
-        _ => (404, String::new()),
-    });
+    let put = |name: &str| if name == "bdplus" { 503 } else { 204 };
+    let (addr, seen) = service_that(&["samples"], &["bdplus"], (404, ""), put);
     let sent_again = || {
-        let src = source_via("sent-again.test", T_IDLE, move || Ok(vec![addr]));
-        assert!(src.get_unit_keys(&bdplus_disc()).unwrap().is_empty());
+        let src = source_at("sent-again.test", addr);
+        assert_eq!(ask(&src, &bdplus_disc()), Ok(0));
         bodies_of(&seen, "bdplus").len() >= 2
     };
     assert!(eventually(Duration::from_secs(5), sent_again));
@@ -806,8 +736,8 @@ fn bdplus_files_that_cannot_be_read_are_not_sent() {
         ("unread-need.test", &["samples", "bdplus"], &[]),
     ] {
         let (addr, seen) = service(need, later, (200, KEYS));
-        let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-        assert_eq!(src.get_unit_keys(&disc).unwrap().len(), 1, "{host}");
+        let src = source_at(host, addr);
+        assert_eq!(ask(&src, &disc), Ok(1), "{host}");
         std::thread::sleep(Duration::from_millis(200));
         assert!(bodies_of(&seen, "bdplus").is_empty(), "{host}");
     }
@@ -826,27 +756,27 @@ fn an_upload_whose_file_turns_out_to_be_unreadable_is_broken_off() {
         ..Default::default()
     };
     let (addr, _) = service(&["samples", "bdplus"], &[], (200, KEYS));
-    let src = source_via("broken-off.test", T_IDLE, move || Ok(vec![addr]));
-    assert_eq!(src.get_unit_keys(&disc).unwrap().len(), 1);
+    let src = source_at("broken-off.test", addr);
+    assert_eq!(ask(&src, &disc), Ok(1));
 
     let tar = tar(disc.bdplus_files().unwrap()).expect("a tar");
-    let given = put(&src.endpoint(), ID, "bdplus", tar, &Halt::new());
+    let given = put(&src.service, ID, "bdplus", tar, &Halt::new());
     assert!(matches!(given, Ok(Given::Unreadable)));
 }
 
 // `null` is no list, as if the field was not there.
 #[test]
 fn a_list_that_is_null_names_nothing() {
-    let (addr, seen) = key_service(|r| match r.asked().split(' ').next() {
-        Some("POST") => (
+    let (addr, seen) = key_service(|r| match r.method() {
+        "POST" => (
             200,
             format!(r#"{{"id":"{ID}","need":["samples"],"later":null}}"#),
         ),
-        Some("PUT") => (204, String::new()),
+        "PUT" => (204, String::new()),
         _ => (200, KEYS.into()),
     });
-    let src = source_via("null.test", T_IDLE, move || Ok(vec![addr]));
-    assert_eq!(src.get_unit_keys(&bdplus_disc()).unwrap().len(), 1);
+    let src = source_at("null.test", addr);
+    assert_eq!(ask(&src, &bdplus_disc()), Ok(1));
     assert_eq!(asked(&seen).len(), 3);
     let nothing = format!(r#"{{"id":"{ID}","need":null,"later":null}}"#);
     assert!(parse_opened(nothing.as_bytes()).is_ok_and(|o| o.need.is_empty()));
@@ -855,12 +785,8 @@ fn a_list_that_is_null_names_nothing() {
 
 #[test]
 fn nothing_is_sent_afterwards_when_the_service_gave_no_answer() {
-    let (addr, seen) = key_service(|r| match r.asked().split(' ').next() {
-        Some("POST") => (200, opened(&["samples"], &["bdplus"])),
-        Some("PUT") => (204, String::new()),
-        _ => (0, String::new()),
-    });
-    let src = source_via("no-answer.test", T_IDLE, move || Ok(vec![addr]));
+    let (addr, seen) = service(&["samples"], &["bdplus"], (0, ""));
+    let src = source_at("no-answer.test", addr);
     assert!(src.get_unit_keys(&bdplus_disc()).is_err());
     assert!(src.last_failure_was_transport());
     std::thread::sleep(Duration::from_millis(200));
@@ -909,23 +835,13 @@ fn a_tar_that_cannot_be_right_is_not_made() {
 
 // ── The log ────────────────────────────────────────────────────────────
 
-// What `work` logs. It runs on this thread, where the subscriber is.
-fn log_of(work: impl FnOnce()) -> String {
-    let log = Arc::new(Mutex::new(String::new()));
-    // A second live dispatcher keeps tracing from caching another test thread's "no one
-    // is listening" for the callsite.
-    let _other = tracing::Dispatch::new(LogCapture(Arc::default()));
-    tracing::subscriber::with_default(LogCapture(log.clone()), work);
-    log.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
 #[test]
 fn the_log_tells_the_two_refusals_apart_and_holds_no_id_token_or_key() {
     let halt = Halt::new();
     let (addr, _) = service(&["samples"], &["bdplus"], (200, KEYS));
-    let good = source_via("log-good.test", T_IDLE, move || Ok(vec![addr])).endpoint();
+    let good = source_at("log-good.test", addr).service;
     let (addr, _) = key_service(|_| (404, String::new()));
-    let bad = source_via("log-bad.test", T_IDLE, move || Ok(vec![addr])).endpoint();
+    let bad = source_at("log-bad.test", addr).service;
 
     let hash = "00112233445566778899aabbccddeeff00112233";
     let refused = log_of(|| {
@@ -958,8 +874,7 @@ fn the_log_tells_the_two_refusals_apart_and_holds_no_id_token_or_key() {
 
 #[test]
 fn a_failed_upload_afterwards_is_one_debug_line() {
-    let refused: SocketAddr = ([127, 0, 0, 1], 1).into();
-    let down = source_via("log-later.test", T_IDLE, move || Ok(vec![refused])).endpoint();
+    let down = source_at("log-later.test", REFUSED).service;
     let log = log_of(|| {
         assert!(!send_one_later(&down, ID, "bdplus", vec![1, 2, 3].into()));
     });
