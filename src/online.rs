@@ -556,6 +556,10 @@ impl<In: Transport> Transport for IdleTransport<In> {
 
 /// What every HTTP client of freemkv starts from. ureq is built without a crypto library, so an
 /// agent with any other start fails each HTTPS request.
+#[expect(
+    deprecated,
+    reason = "rustls: ring has no post-quantum key exchange; aws-lc adds 2 MB"
+)]
 pub fn agent_config() -> ConfigBuilder<AgentScope> {
     static RING: LazyLock<Arc<CryptoProvider>> =
         LazyLock::new(|| Arc::new(ring::default_provider()));
