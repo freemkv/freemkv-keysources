@@ -125,7 +125,9 @@ fn take_up(base_url: &str, disc_hash: &str, name: &str) -> bool {
     let mut taken = TAKEN_UP.lock().unwrap_or_else(|e| e.into_inner());
     taken.retain(|_, since| since.elapsed() < ID_LIFETIME);
     let of = (base_url.to_owned(), disc_hash.to_owned(), name.to_owned());
-    taken.insert(of, Instant::now()).is_none()
+    let now = !taken.contains_key(&of);
+    taken.entry(of).or_insert_with(Instant::now);
+    now
 }
 
 /// It was not sent after all, so that a later scan does it.

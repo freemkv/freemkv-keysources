@@ -191,7 +191,8 @@ fn assert_fields(api: &serde_json::Value, schema: &serde_json::Value, value: &se
             .unwrap_or_else(|| panic!("no {name}"));
         return assert_fields(api, target, value);
     }
-    match schema["type"].as_str() {
+    let kind = &schema["type"];
+    match kind.as_str().or(kind[0].as_str()) {
         Some("object") => {
             let value = value.as_object().expect("an object");
             for field in schema["required"].as_array().into_iter().flatten() {

@@ -187,7 +187,8 @@
       "Id": { "type": "string", "pattern": "^[0-9A-Za-z]{16,64}$" },
       "Name": { "type": "string", "pattern": "^[0-9A-Za-z_-][0-9A-Za-z._-]{0,63}$" },
       "Names": {
-        "type": "array",
+        "type": ["array", "null"],
+        "description": "null is the same as no list",
         "maxItems": 32,
         "items": { "$ref": "#/components/schemas/Name" }
       },
@@ -195,7 +196,7 @@
         "type": "object",
         "required": ["need"],
         "properties": {
-          "need": { "$ref": "#/components/schemas/Names", "minItems": 1 }
+          "need": { "$ref": "#/components/schemas/Names", "type": "array", "minItems": 1 }
         }
       },
       "Keys": {

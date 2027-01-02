@@ -953,7 +953,8 @@ impl OnlineSource {
         // Prove the minimum by TYPE: `DecodeSampleSet` only exists with >=
         // MIN_SAMPLE_UNITS units, so the service can't be given too few
         // (which risks it matching an incidental unit — FMTS).
-        let gathered = ctx.samples(MAX_SAMPLE_UNITS).unwrap_or_default();
+        let mut gathered = ctx.samples(MAX_SAMPLE_UNITS).unwrap_or_default();
+        gathered.truncate(MAX_SAMPLE_UNITS);
         let n = gathered.len();
         let Some(samples) = DecodeSampleSet::new(gathered) else {
             tracing::info!(
