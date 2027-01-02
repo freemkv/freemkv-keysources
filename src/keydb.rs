@@ -386,7 +386,10 @@ impl KeydbSource {
         std::thread::Builder::new()
             .name("keysource-keydb".into())
             .spawn(move || tx.send(read(&source, Some(&stop))))?;
-        match halt.recv_timeout(&rx, Duration::MAX)? {
+        match halt
+            .recv_timeout(&rx, Duration::MAX)
+            .map_err(|_| Error::Halted)?
+        {
             Recv::Item(answer) => answer,
             _ => Err(std::io::Error::other("the keydb reader panicked")),
         }
