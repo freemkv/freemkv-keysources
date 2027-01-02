@@ -14,12 +14,11 @@ categories = ["multimedia"]
 publish = false
 
 [dependencies]
-# The crate provides the `KeySource` trait + `Key`/`DiscInputs` types these impls fill.
 # libfreemkv is git-only now; the committed [patch.crates-io] below redirects this
 # bare version req to the libfreemkv git tag (local dev overrides it to a path).
 libfreemkv = "1.8"
 # OnlineSource: the key service protocol over HTTPS.
-ureq = { version = "3", features = ["json"] }
+ureq = "3"
 serde_json = "1"
 # KeydbSource::save: decompress a downloaded keydb (.zip / .gz). Same versions
 # already in the resolved graph via libfreemkv — no new tree, no new HTTP stack.

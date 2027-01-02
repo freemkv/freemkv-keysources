@@ -26,9 +26,6 @@ impl ResolveCtx for HashCtx {
     fn disc_hash(&self) -> &str {
         &self.hash
     }
-    fn title(&self) -> Option<&str> {
-        None
-    }
     fn vid(&self) -> Option<Vid> {
         None
     }
@@ -189,7 +186,7 @@ fn main() {
         KeydbSource::new(&path).get_unit_keys(&hit).expect("lookup")
     });
     time("KeydbSource::new + host_certs (cold)", 3, || {
-        KeydbSource::new(&path).host_certs()
+        KeydbSource::new(&path).host_certs(None)
     });
 
     let src = KeydbSource::new(&path);
@@ -212,7 +209,7 @@ fn main() {
     time("warm resolve_unit_keys (miss)", 1000, || {
         src.resolve_unit_keys(&miss).expect("miss")
     });
-    time("warm host_certs()", 1000, || src.host_certs());
+    time("warm host_certs()", 1000, || src.host_certs(None));
     drop(src);
     show_rss("warm KeydbSource dropped");
 
@@ -234,7 +231,7 @@ fn main() {
             .expect("lookup")
     });
     time("KeydbSource::shared per scan + host_certs", 1000, || {
-        KeydbSource::shared(&path).host_certs()
+        KeydbSource::shared(&path).host_certs(None)
     });
     show_rss("shared source registered (held for process)");
 

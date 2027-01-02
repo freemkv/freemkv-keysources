@@ -1,73 +1,15 @@
 use super::*;
+use crate::test_fixtures::{cert_fields, dk_fields, entry_fields, hx, scratch};
 use std::path::PathBuf;
 
 fn scratch_file(tag: &str, bytes: &[u8]) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static CTR: AtomicU64 = AtomicU64::new(0);
-    let n = CTR.fetch_add(1, Ordering::Relaxed);
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target/test-scratch")
-        .join(format!("keydb-index-{}-{}-{}", std::process::id(), tag, n));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("keydb.cfg");
+    let path = scratch(tag).join("keydb.cfg");
     std::fs::write(&path, bytes).unwrap();
     path
 }
 
-fn hx(b: u8, n: usize) -> String {
-    format!("{b:02x}").repeat(n)
-}
-
-// Every field of a disc entry, for comparison (DiscEntry has no PartialEq).
-type EntryFields = (
-    String,
-    String,
-    Option<[u8; 16]>,
-    Option<[u8; 16]>,
-    Option<[u8; 16]>,
-    Vec<(u32, [u8; 16])>,
-    Option<u32>,
-    Option<u64>,
-    bool,
-);
-
-fn fields(e: &DiscEntry) -> EntryFields {
-    (
-        e.disc_hash.to_string(),
-        e.title.clone(),
-        e.media_key,
-        e.vid,
-        e.vuk,
-        e.unit_keys.clone(),
-        e.mkb_version,
-        e.volume_size,
-        e.is_uhd,
-    )
-}
-
-type CertFields = (
-    [u8; 20],
-    Vec<u8>,
-    Option<[u8; 32]>,
-    Option<Vec<u8>>,
-    Option<u32>,
-);
-
-fn cert_fields(c: &crate::keydb_format::KeydbHostCert) -> CertFields {
-    (
-        c.cert.private_key,
-        c.cert.certificate.clone(),
-        c.cert.private_key_v2,
-        c.cert.certificate_v2.clone(),
-        c.revoked_at_mkb,
-    )
-}
-
-fn dk_fields(keys: &[libfreemkv::aacs::types::DeviceKey]) -> Vec<([u8; 16], u16, u32, u8)> {
-    keys.iter()
-        .map(|d| (d.key, d.node, d.uv, d.u_mask_shift))
-        .collect()
+fn h40(b: u8) -> String {
+    format!("0x{}", hx(b, 20))
 }
 
 // The odd forms a caller may pass for one stored hash, all of which `find_disc` accepts.
@@ -107,13 +49,8 @@ fn assert_parity(tag: &str, text: &str, extra_queries: &[&str]) {
         "{tag}: DKs"
     );
     assert_eq!(
-        index
-            .keys
-            .host_certs
-            .iter()
-            .map(cert_fields)
-            .collect::<Vec<_>>(),
-        db.host_certs.iter().map(cert_fields).collect::<Vec<_>>(),
+        cert_fields(&index.keys.host_certs),
+        cert_fields(&db.host_certs),
         "{tag}: host certs"
     );
 
@@ -125,18 +62,14 @@ fn assert_parity(tag: &str, text: &str, extra_queries: &[&str]) {
     queries.push(String::new());
     queries.push("0x".into());
     for q in &queries {
-        let want = db.find_disc(q).map(fields);
+        let want = db.find_disc(q).map(entry_fields);
         let got = match index.find(&file, q).expect("lookup reads") {
-            Lookup::Found(e) => Some(fields(&e)),
+            Lookup::Found(e) => Some(entry_fields(&e)),
             Lookup::Missing => None,
             Lookup::Stale => panic!("{tag}: unchanged file reported stale for {q:?}"),
         };
         assert_eq!(got, want, "{tag}: query {q:?}");
     }
-}
-
-fn h40(b: u8) -> String {
-    format!("0x{}", hx(b, 20))
 }
 
 #[test]
@@ -265,13 +198,18 @@ fn a_round_tripped_keydb_matches_the_parser() {
 }
 
 #[test]
-fn hash20_decodes_either_case_and_rejects_the_rest() {
-    let lower = hash20(hx(0xab, 20).as_bytes()).unwrap();
-    assert_eq!(lower, [0xab; 20]);
-    assert_eq!(hash20(hx(0xab, 20).to_uppercase().as_bytes()), Some(lower));
-    assert_eq!(hash20(hx(0xab, 19).as_bytes()), None);
-    assert_eq!(hash20(format!("{}a", hx(0xab, 20)).as_bytes()), None);
-    assert_eq!(hash20("g".repeat(40).as_bytes()), None);
+fn exact_hex_takes_its_digits_in_either_case_and_nothing_else() {
+    assert_eq!(exact_hex(&hx(0xab, 20)), Some([0xab; 20]));
+    assert_eq!(exact_hex(&hx(0xab, 20).to_uppercase()), Some([0xab; 20]));
+    for bad in [
+        hx(0xab, 19),
+        format!("{}a", hx(0xab, 20)),
+        "g".repeat(40),
+        format!("0x{}", hx(0xab, 19)),
+        format!(" {} ", hx(0xab, 19)),
+    ] {
+        assert_eq!(exact_hex::<20>(&bad), None, "{bad:?}");
+    }
 }
 
 #[test]
@@ -343,26 +281,23 @@ fn a_non_utf8_keydb_gives_the_loaders_error() {
 // Over the cap wins over bad UTF-8, as in the loader; exactly at the cap is accepted.
 #[test]
 fn the_size_cap_matches_the_loader_at_both_edges() {
-    let over = scratch_file("cap-over", b"\xff0xaabb = T\n");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&over)
-        .unwrap()
-        .set_len(MAX_KEYDB_BYTES + 1)
-        .unwrap();
+    assert_eq!(MAX_KEYDB_BYTES, 128 * 1024 * 1024);
+    let file_of = |tag, start: &[u8], len| {
+        let path = scratch_file(tag, start);
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(len).unwrap();
+        path
+    };
+    let over = file_of("cap-over", b"\xff0xaabb = T\n", MAX_KEYDB_BYTES + 1);
     assert_same_error(&over);
-    std::fs::remove_file(&over).ok();
+    std::fs::remove_file(&over).unwrap();
 
-    let at = scratch_file("cap-at", b"0xaabb = T\n");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&at)
-        .unwrap()
-        .set_len(MAX_KEYDB_BYTES)
-        .unwrap();
+    let at = file_of("cap-at", b"0xaabb = T\n", MAX_KEYDB_BYTES);
     let index = KeydbIndex::build(&File::open(&at).unwrap(), &at).expect("at the cap loads");
     assert_eq!(index.entries(), 1);
-    std::fs::remove_file(&at).ok();
+    let db = KeyDb::load(&at).expect("at the cap loads");
+    assert_eq!(db.disc_entries.len(), 1);
+    std::fs::remove_file(&at).unwrap();
 }
 
 #[test]

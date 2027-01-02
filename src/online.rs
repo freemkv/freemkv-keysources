@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use libfreemkv::aacs::types::{HostCert, UnitKey};
-use libfreemkv::halt::Liveness;
-use libfreemkv::keysource::{DecodeSampleSet, DiscFile, ResolveCtx};
+use libfreemkv::halt::{Liveness, Recv, WAIT_SLICE};
+use libfreemkv::keysource::{DecodeSampleSet, DiscFile, MIN_SAMPLE_UNITS, ResolveCtx};
+// Addresses no connection can reach (unspecified, multicast, broadcast, Class E); LAN,
+// loopback and link-local are valid home-network targets. One rule shared with libfreemkv.
+use libfreemkv::mux::is_blocked_ip;
 use libfreemkv::{Error, Halt, KeySource};
 use ureq::config::Config;
 use ureq::http::Uri;
@@ -18,6 +21,8 @@ use ureq::unversioned::transport::time::Duration as UreqDuration;
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
 };
+
+use crate::{exact_hex, lock};
 
 mod disc;
 use disc::{KeyKind, Known, Lookup, Upload, protocol_hash};
@@ -28,20 +33,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Server-side upload processing allowance in the first-byte budget, bytes per second (T17, D3).
 const FIRST_BYTE_RATE: u64 = 256 * 1024;
-/// Queries in flight per key-service host (stop-design-v5 §2.7).
-const MAX_QUERY_WORKERS_PER_HOST: usize = 4;
-/// How often a waiting caller re-checks its halt (the Stop design's `WAIT_SLICE`).
-pub(crate) const WORKER_POLL_SLICE: Duration = Duration::from_millis(20);
-/// Minimum encrypted-content samples the online source will send in one key
-/// request — re-exported from the base crate
-/// ([`libfreemkv::keysource::MIN_SAMPLE_UNITS`]) so this crate and
-/// libfreemkv's own FMTS forensic query share ONE value.
-///
-/// A request carrying fewer samples is refused (empty result, never sent)
-/// since the service identifies the key by which submitted unit it decrypts
-/// and too few risks a false-positive match. Kept public so gathering
-/// callers (the CLI, autorip) sample at least this many.
-pub use libfreemkv::keysource::MIN_SAMPLE_UNITS;
+/// Queries in flight per key-service host (stop-design-v5 §2.7), and host lookups.
+const MAX_THREADS_PER_HOST: usize = 4;
 /// The most content samples a key service is given at once.
 const MAX_SAMPLE_UNITS: usize = 64;
 /// Hard cap on the key-service response body. A real unit-key reply is a few
@@ -53,22 +46,44 @@ const MAX_HOST_CERT_BYTES: usize = 4 * 1024;
 /// How long a scan waits for the service's host certificate before it goes on without one.
 const HOST_CERT_WAIT: Duration = Duration::from_secs(15);
 
-// Addresses no connection can reach (unspecified, multicast, broadcast, Class E); LAN,
-// loopback and link-local are valid home-network targets. One rule shared with libfreemkv.
-use libfreemkv::mux::is_blocked_ip;
-
-// Why resolve_and_guard rejected a URL, split by the operator action each
-// demands: Config is a standing misconfiguration (never self-heals),
-// Unreachable is the service down now. Both are Err from query, never Ok(empty).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GuardFail {
-    // Malformed URL, bad scheme, or a host that resolves to an invalid
-    // address. Operator configuration; retrying changes nothing.
-    Config,
-    // Host did not resolve — DNS failure or timeout. Service unreachable;
-    // nothing known about this disc's key. Transient.
-    Unreachable,
+/// Why a key-service URL was rejected; `message` is [`validate_keyserver_url`]'s text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyserverUrlRejection {
+    temporary: bool,
+    pub message: String,
 }
+
+impl KeyserverUrlRejection {
+    // Malformed, a bad scheme, or an invalid address: retrying changes nothing.
+    fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            temporary: false,
+            message: message.into(),
+        }
+    }
+
+    // The host did not resolve, which says nothing about a disc's key.
+    fn temporary(message: impl Into<String>) -> Self {
+        Self {
+            temporary: true,
+            message: message.into(),
+        }
+    }
+
+    /// Whether the URL can start working without a config change: only the host lookup failed
+    /// (DNS failure, timeout, lookup cap).
+    pub fn is_temporary(&self) -> bool {
+        self.temporary
+    }
+}
+
+impl std::fmt::Display for KeyserverUrlRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for KeyserverUrlRejection {}
 
 // What follows `http://` in the address of a mock key service on this machine, `None` for every
 // other address. Only with the test feature `http-on-loopback`, which no release is built with.
@@ -78,68 +93,46 @@ fn http_on_loopback(url: &str) -> Option<&str> {
     (cfg!(feature = "http-on-loopback") && is_mock).then_some(authority)
 }
 
-// The `(host, port)` a key-service URL names; `Config` when it is not an https URL with a host.
-fn split_authority(url: &str) -> Result<(String, u16), (GuardFail, String)> {
-    // ONLY https: a key request carries key material and a replayable
-    // bearer token, so cleartext `http://` is refused here in the shared guard —
-    // a standing operator fault (`Config`) caught once at config time, not per rip.
+// The `(host, port)` a key-service URL names; a permanent rejection when it is not an https URL
+// with a host.
+fn split_authority(url: &str) -> Result<(&str, u16), KeyserverUrlRejection> {
+    let reject = KeyserverUrlRejection::permanent;
+    // ONLY https: a key request carries key material and a replayable bearer token, so
+    // cleartext `http://` is refused here, once at config time and not per rip.
     let https = url.strip_prefix("https://");
-    let Some(authority) = https.or_else(|| http_on_loopback(url)) else {
-        return Err((
-            GuardFail::Config,
-            "URL scheme must be https:// (cleartext http:// is refused)".into(),
-        ));
-    };
-    let default_port = 443u16;
+    let authority = https
+        .or_else(|| http_on_loopback(url))
+        .ok_or_else(|| reject("URL scheme must be https:// (cleartext http:// is refused)"))?;
     let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
     let authority = authority.rsplit('@').next().unwrap_or(authority);
-    if authority.is_empty() {
-        return Err((GuardFail::Config, "URL has no host".into()));
-    }
-    let (host, port): (String, u16) = if let Some(stripped) = authority.strip_prefix('[') {
-        match stripped.split_once(']') {
-            Some((h, after)) => {
-                // The only thing allowed after `]` is an optional `:port`. A non-empty
-                // tail that isn't `:port` (e.g. `[::1]extra`) is garbage — reject as
-                // `Config` rather than silently drop it and connect on the default port.
-                let p = if after.is_empty() {
-                    default_port
-                } else if let Some(port_str) = after.strip_prefix(':') {
-                    port_str
-                        .parse::<u16>()
-                        .map_err(|_| (GuardFail::Config, "invalid port".to_string()))?
-                } else {
-                    return Err((GuardFail::Config, "malformed IPv6 authority".into()));
-                };
-                (h.to_string(), p)
-            }
-            None => return Err((GuardFail::Config, "malformed IPv6 host".into())),
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, after) = bracketed
+            .split_once(']')
+            .ok_or_else(|| reject("malformed IPv6 host"))?;
+        let port = after.strip_prefix(':');
+        // `[::1]extra` is refused, not silently connected to on the default port.
+        if port.is_none() && !after.is_empty() {
+            return Err(reject("malformed IPv6 authority"));
         }
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        match p.parse::<u16>() {
-            Ok(p) => (h.to_string(), p),
-            // A malformed port (e.g. `:notaport`) is an operator config typo, not a service
-            // outage — reject as `Config`, same as the bracketed-IPv6 branch above.
-            Err(_) => return Err((GuardFail::Config, "invalid port".into())),
-        }
+        (host, port)
     } else {
-        (authority.to_string(), default_port)
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
     };
+    let port = port
+        .map_or(Ok(443), |p| p.parse::<u16>())
+        .map_err(|_| reject("invalid port"))?;
     if host.is_empty() {
-        return Err((GuardFail::Config, "URL has no host".into()));
+        return Err(reject("URL has no host"));
     }
     if url.contains(['?', '#']) {
-        return Err((
-            GuardFail::Config,
-            "the URL must be a base address, without ? or #".into(),
-        ));
+        return Err(reject("the URL must be a base address, without ? or #"));
     }
     // The HTTP client's own parser, so a URL that passes here is one it will send to.
     if url.parse::<Uri>().is_err() {
-        return Err((
-            GuardFail::Config,
-            "URL contains a character that is not allowed".into(),
-        ));
+        return Err(reject("URL contains a character that is not allowed"));
     }
     Ok((host, port))
 }
@@ -183,181 +176,121 @@ thread_local! {
     static DNS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-fn dns_lookups() -> usize {
-    DNS_LOOKUPS.with(std::cell::Cell::get)
+/// The threads at work per host.
+type InFlight = Mutex<BTreeMap<String, usize>>;
+
+// A lookup can hang for the OS resolver's timeout, and is never joined. Capped PER HOST: with a
+// global cap one dead key service would starve a healthy one.
+static DNS_INFLIGHT: InFlight = Mutex::new(BTreeMap::new());
+
+// Per spec, stop-design-v5 §2.7: "a worker capped at 4 per host … When the cap is full, the
+// caller waits halt-aware for a slot (D4)." A slot is freed only when its worker ends.
+static QUERY_INFLIGHT: InFlight = Mutex::new(BTreeMap::new());
+
+/// One of a host's [`MAX_THREADS_PER_HOST`] places in an [`InFlight`], released on drop.
+struct Slot {
+    of: &'static InFlight,
+    host: String,
 }
 
-const MAX_DNS_THREADS_PER_HOST: usize = 4;
-static DNS_INFLIGHT: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+impl Slot {
+    // `None` while all of them are taken.
+    fn take(of: &'static InFlight, host: &str) -> Option<Self> {
+        let host = host.to_owned();
+        let mut in_flight = lock(of);
+        let n = in_flight.entry(host.clone()).or_insert(0);
+        if *n >= MAX_THREADS_PER_HOST {
+            return None;
+        }
+        *n += 1;
+        Some(Self { of, host })
+    }
 
-/// One counted DNS lookup thread for a host, released on drop.
-struct DnsSlot(String);
+    // Runs `work` on a thread that holds the slot until it ends, also when nobody waits for it
+    // any more. `false`, and a free slot, when the thread could not be started.
+    fn spawn(self, name: &str, work: impl FnOnce() + Send + 'static) -> bool {
+        let named = std::thread::Builder::new().name(name.into());
+        let spawned = named.spawn(move || {
+            let _slot = self;
+            work();
+        });
+        spawned.is_ok()
+    }
+}
 
-impl Drop for DnsSlot {
+impl Drop for Slot {
     fn drop(&mut self) {
-        let mut inflight = DNS_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = inflight.get_mut(&self.0) {
+        let mut in_flight = lock(self.of);
+        if let Some(n) = in_flight.get_mut(&self.host) {
             *n -= 1;
             if *n == 0 {
-                inflight.remove(&self.0);
+                in_flight.remove(&self.host);
             }
         }
     }
 }
 
-// Resolve `url`'s host, validating every address against the SSRF guard;
-// returns pinned socket addrs or a rejection reason + message. SECURITY: the
-// message names the address — log only at config time, never in `query`.
-fn resolve_and_guard(url: &str) -> Result<Vec<SocketAddr>, (GuardFail, String)> {
+// Resolve `url`'s host, validating every address against the SSRF guard; returns pinned socket
+// addrs or a rejection. SECURITY: the message names the address — log only at config time,
+// never in `query`.
+fn resolve_and_guard(url: &str) -> Result<Vec<SocketAddr>, KeyserverUrlRejection> {
+    const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+    let down = KeyserverUrlRejection::temporary;
     let (host, port) = split_authority(url)?;
-    // `to_socket_addrs` is a BLOCKING DNS lookup that can hang for the OS
-    // resolver timeout and freeze the calling rip thread, so run it on a
-    // spawned thread with a bounded deadline (mirrors autorip/libfreemkv).
-    let addrs: Vec<SocketAddr> = {
-        use std::sync::mpsc;
-        const DNS_TIMEOUT: Duration = Duration::from_secs(10);
-        // Resolver threads can hang for the OS timeout and are never joined, leaking
-        // a thread+stack per attempt — so cap outstanding ones PER HOST (a global cap
-        // lets one dead keyserver starve a healthy different one).
-        {
-            let mut inflight = DNS_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-            let n = inflight.entry(host.clone()).or_insert(0);
-            if *n >= MAX_DNS_THREADS_PER_HOST {
-                return Err((
-                    GuardFail::Unreachable,
-                    "too many concurrent DNS resolutions in flight for this host".into(),
-                ));
-            }
-            *n += 1;
-        }
-        let host = host.clone();
-        let slot = DnsSlot(host.clone());
-        let (tx, rx) = mpsc::channel();
-        #[cfg(test)]
-        DNS_LOOKUPS.with(|c| c.set(c.get() + 1));
-        let spawned = std::thread::Builder::new()
-            .name("keysource-dns".into())
-            .spawn(move || {
-                // Held until the (possibly long-hung) lookup returns, so the cap counts
-                // lookups truly in flight; a thread that never starts drops it at once.
-                let _slot = slot;
-                let res = (host.as_str(), port)
-                    .to_socket_addrs()
-                    .map(|it| it.collect::<Vec<SocketAddr>>());
-                // Receiver may be gone after the timeout — ignore the send error.
-                let _ = tx.send(res);
-            });
-        if spawned.is_err() {
-            return Err((
-                GuardFail::Unreachable,
-                "could not start the DNS lookup".into(),
-            ));
-        }
-        match rx.recv_timeout(DNS_TIMEOUT) {
-            Ok(Ok(addrs)) => addrs,
-            Ok(Err(e)) => {
-                return Err((
-                    GuardFail::Unreachable,
-                    format!("could not resolve host: {e}"),
-                ));
-            }
-            Err(_) => return Err((GuardFail::Unreachable, "DNS resolution timed out".into())),
-        }
-    };
+    // `to_socket_addrs` blocks for as long as the OS resolver likes, so it has its own thread
+    // and the caller a deadline.
+    let slot = Slot::take(&DNS_INFLIGHT, host)
+        .ok_or_else(|| down("too many concurrent DNS resolutions in flight for this host"))?;
+    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<SocketAddr>>>();
+    #[cfg(test)]
+    DNS_LOOKUPS.set(DNS_LOOKUPS.get() + 1);
+    let host = host.to_owned();
+    let started = slot.spawn("keysource-dns", move || {
+        let found = (host.as_str(), port).to_socket_addrs();
+        let _ = tx.send(found.map(Iterator::collect));
+    });
+    if !started {
+        return Err(down("could not start the DNS lookup"));
+    }
+    let addrs = rx
+        .recv_timeout(DNS_TIMEOUT)
+        .map_err(|_| down("DNS resolution timed out"))?
+        .map_err(|e| KeyserverUrlRejection::temporary(format!("could not resolve host: {e}")))?;
     if addrs.is_empty() {
-        return Err((
-            GuardFail::Unreachable,
-            "host did not resolve to any address".into(),
-        ));
+        return Err(down("host did not resolve to any address"));
     }
-    for a in &addrs {
-        if is_blocked_ip(a.ip()) {
-            return Err((
-                GuardFail::Config,
-                format!("refusing to connect to invalid address {}", a.ip()),
-            ));
-        }
-    }
+    addrs.iter().try_for_each(|a| guard(a.ip()))?;
     Ok(addrs)
 }
 
+fn guard(ip: IpAddr) -> Result<(), KeyserverUrlRejection> {
+    if is_blocked_ip(ip) {
+        let message = format!("refusing to connect to invalid address {ip}");
+        return Err(KeyserverUrlRejection::permanent(message));
+    }
+    Ok(())
+}
+
 /// Validate a key-service base URL before it is handed to [`OnlineSource`].
-/// Requires `https` (cleartext `http` is rejected as a `Config` fault — see
-/// `resolve_and_guard`), extracts the host, and rejects any host that is — or
-/// resolves to — an unspecified / multicast / broadcast / reserved address. Returns `Ok(())`
-/// so a caller can gate `OnlineSource`; the error string says why.
+/// Requires `https` (cleartext `http` is refused), extracts the host, and rejects any host that
+/// is — or resolves to — an unspecified / multicast / broadcast / reserved address. The error
+/// string says why.
 ///
 /// The *config-time* check; [`OnlineSource`] re-guards before each request, closing the DNS-rebind window.
 pub fn validate_keyserver_url(url: &str) -> Result<(), String> {
-    check_keyserver_url(url).map_err(|r| r.message)
-}
-
-/// Whether a rejected key-service URL can start working without a config change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum KeyserverUrlFault {
-    /// Bad scheme, host or port, or an invalid address: retrying changes nothing.
-    Permanent,
-    /// The host did not resolve (DNS failure, timeout, lookup cap): may succeed later.
-    Temporary,
-}
-
-/// Why [`check_keyserver_url`] rejected a URL; `message` is [`validate_keyserver_url`]'s text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct KeyserverUrlRejection {
-    pub fault: KeyserverUrlFault,
-    pub message: String,
-}
-
-impl KeyserverUrlRejection {
-    pub fn is_temporary(&self) -> bool {
-        self.fault == KeyserverUrlFault::Temporary
-    }
-}
-
-impl std::fmt::Display for KeyserverUrlRejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for KeyserverUrlRejection {}
-
-impl From<(GuardFail, String)> for KeyserverUrlRejection {
-    fn from((fail, message): (GuardFail, String)) -> Self {
-        let fault = match fail {
-            GuardFail::Config => KeyserverUrlFault::Permanent,
-            GuardFail::Unreachable => KeyserverUrlFault::Temporary,
-        };
-        Self { fault, message }
-    }
+    resolve_and_guard(&to_base_url(url))
+        .map(drop)
+        .map_err(|rejection| rejection.message)
 }
 
 /// The key-service URL checks that need no DNS lookup: `https`, a host, a valid port, and
-/// no literal invalid address (unspecified, multicast, broadcast, Class E). Every rejection is
-/// [`KeyserverUrlFault::Permanent`]. For a factory build, which no Stop can reach: the host
-/// lookup (and its guard) runs at the first query, on the source's worker. That query is
-/// Stop-aware (`ctx.halt()`, ST-K1b, J10); this static check itself opens no socket.
+/// no literal invalid address (unspecified, multicast, broadcast, Class E). No rejection is
+/// temporary. For a factory build, which no Stop can reach: the host lookup (and its guard) runs
+/// at the first query, which is Stop-aware (`ctx.halt()`, ST-K1b, J10).
 pub fn check_keyserver_url_static(url: &str) -> Result<(), KeyserverUrlRejection> {
-    let (host, _) = split_authority(&to_base_url(url)).map_err(KeyserverUrlRejection::from)?;
-    let literal = host.trim_start_matches('[').trim_end_matches(']');
-    match literal.parse::<IpAddr>() {
-        Ok(ip) if is_blocked_ip(ip) => Err(KeyserverUrlRejection::from((
-            GuardFail::Config,
-            format!("refusing to connect to invalid address {ip}"),
-        ))),
-        _ => Ok(()),
-    }
-}
-
-/// [`validate_keyserver_url`] with a typed verdict: [`KeyserverUrlFault::Temporary`] only when
-/// the host lookup failed, so a caller can keep the source and retry at request time.
-pub fn check_keyserver_url(url: &str) -> Result<(), KeyserverUrlRejection> {
-    resolve_and_guard(&to_base_url(url))
-        .map(|_| ())
-        .map_err(Into::into)
+    let url = to_base_url(url);
+    let (host, _) = split_authority(&url)?;
+    host.parse::<IpAddr>().map_or(Ok(()), guard)
 }
 
 // ureq's `ResolvedSocketAddrs` is a fixed 16-slot array; `push`ing a 17th
@@ -458,7 +391,7 @@ thread_local! {
 struct Wire {
     /// The request's path for the log, with `<id>` for a disc's id.
     path: &'static str,
-    started: Option<std::time::Instant>,
+    started: Option<Instant>,
     /// The body's size; the headers sent with it are not counted.
     body_bytes: u64,
     /// A new connection was made, TLS included.
@@ -472,27 +405,15 @@ struct Wire {
 }
 
 thread_local! {
-    static WIRE: std::cell::Cell<Wire> = const {
-        std::cell::Cell::new(Wire {
-            path: "",
-            started: None,
-            body_bytes: 0,
-            connected: false,
-            sent: 0,
-            answered: false,
-            ended: false,
-        })
-    };
+    static WIRE: std::cell::Cell<Wire> = std::cell::Cell::new(Wire::default());
 }
 
 // Changes this thread's `Wire` and returns it as it then is.
 fn on_wire(change: impl FnOnce(&mut Wire)) -> Wire {
-    WIRE.with(|cell| {
-        let mut w = cell.get();
-        change(&mut w);
-        cell.set(w);
-        w
-    })
+    let mut wire = WIRE.get();
+    change(&mut wire);
+    WIRE.set(wire);
+    wire
 }
 
 /// Upload progress is logged once per this many bytes.
@@ -548,8 +469,8 @@ impl Wire {
 // Bump this thread's active query Liveness, if `Lookup::start` set one; a no-op
 // off a worker thread (or with no ctx.progress()).
 fn bump_active_progress() {
-    ACTIVE_QUERY_PROGRESS.with(|p| {
-        if let Some(progress) = p.borrow().as_ref() {
+    ACTIVE_QUERY_PROGRESS.with_borrow(|progress| {
+        if let Some(progress) = progress {
             progress.bump();
         }
     });
@@ -678,7 +599,7 @@ fn address_kinds(addrs: &[SocketAddr]) -> String {
 }
 
 #[cfg(test)]
-type TestResolve = Arc<dyn Fn() -> Result<Vec<SocketAddr>, (GuardFail, String)> + Send + Sync>;
+type TestResolve = Arc<dyn Fn() -> Result<Vec<SocketAddr>, KeyserverUrlRejection> + Send + Sync>;
 
 // Test seam: replaces the host lookup and the base URL, so a loopback stub can play the service.
 #[cfg(test)]
@@ -689,61 +610,36 @@ struct TestNet {
     idle: Duration,
 }
 
-// Per spec, stop-design-v5 §2.7: "a worker capped at 4 per host … When the cap is full, the
-// caller waits halt-aware for a slot (D4)." A slot is freed only when its worker ends.
-static QUERY_INFLIGHT: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
-
-/// One of a host's [`MAX_QUERY_WORKERS_PER_HOST`] worker slots, released on drop.
-struct QuerySlot(String);
-
-impl Drop for QuerySlot {
-    fn drop(&mut self) {
-        let mut inflight = QUERY_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = inflight.get_mut(&self.0) {
-            *n -= 1;
-            if *n == 0 {
-                inflight.remove(&self.0);
-            }
-        }
-    }
-}
-
-// A slot for `host`, or `None` while all of them are taken.
-fn try_query_slot(host: &str) -> Option<QuerySlot> {
-    let mut inflight = QUERY_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    let n = inflight.entry(host.to_owned()).or_insert(0);
-    if *n >= MAX_QUERY_WORKERS_PER_HOST {
-        return None;
-    }
-    *n += 1;
-    Some(QuerySlot(host.to_owned()))
-}
-
-fn acquire_query_slot(host: &str, halt: &Halt) -> Result<QuerySlot, Error> {
+// What `ready` gives, asked again every slice; `None` once `deadline` has passed. A Stop ends the
+// wait as `Halted`.
+fn poll<T>(
+    halt: &Halt,
+    deadline: Option<Instant>,
+    ready: impl Fn() -> Option<T>,
+) -> Result<Option<T>, Error> {
     loop {
-        if halt.is_cancelled() {
-            return Err(Error::Halted);
+        halt.check()?;
+        if let Some(value) = ready() {
+            return Ok(Some(value));
         }
-        if let Some(slot) = try_query_slot(host) {
-            return Ok(slot);
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(None);
         }
-        std::thread::sleep(WORKER_POLL_SLICE);
+        std::thread::sleep(WAIT_SLICE);
     }
+}
+
+fn acquire_query_slot(host: &str, halt: &Halt) -> Result<Slot, Error> {
+    // Without a deadline only a Stop ends the wait.
+    poll(halt, None, || Slot::take(&QUERY_INFLIGHT, host))?.ok_or(Error::Halted)
 }
 
 // The key a URL's worker slots are counted under. One with no parsable host still gets slots
 // (keyed by the URL); its worker then fails the address guard at once.
 fn slot_host(url: &str) -> String {
     split_authority(url)
-        .map(|(host, _)| host)
-        .unwrap_or_else(|_| url.to_owned())
-}
-
-// Queries holding a worker slot for `host` right now.
-#[cfg(test)]
-fn query_slots_in_flight(host: &str) -> usize {
-    let inflight = QUERY_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    inflight.get(host).copied().unwrap_or(0)
+        .map_or(url, |(host, _)| host)
+        .to_owned()
 }
 
 // Runs `work` (DNS and request) on a worker in one of `host`'s slots.
@@ -752,18 +648,14 @@ fn start_worker<T: Send + 'static>(
     halt: &Halt,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<mpsc::Receiver<T>, Error> {
-    let waited = std::time::Instant::now();
+    let waited = Instant::now();
     let slot = acquire_query_slot(host, halt)?;
     tracing::info!(target: "freemkv::keysource", phase = "keyserver_slot", waited_ms = waited.elapsed().as_millis() as u64, "key-service connection slot acquired");
     let (tx, rx) = mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("keysource-online".into())
-        .spawn(move || {
-            // Held until the worker ends on its own, even after the caller has gone.
-            let _slot = slot;
-            let _ = tx.send(work());
-        });
-    if spawned.is_err() {
+    let started = slot.spawn("keysource-online", move || {
+        let _ = tx.send(work());
+    });
+    if !started {
         tracing::warn!(
             target: "freemkv::keysource",
             phase = "keyserver_request",
@@ -778,56 +670,38 @@ fn start_worker<T: Send + 'static>(
 // ureq"; on Stop it returns `Halted` within a slice, and the worker is abandoned: its answer is
 // dropped with the channel.
 fn worker_answer<T>(answer: &mpsc::Receiver<T>, halt: &Halt) -> Result<T, Error> {
-    loop {
-        halt.check()?;
-        match answer.recv_timeout(WORKER_POLL_SLICE) {
-            Ok(answer) => return Ok(answer),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                tracing::warn!(
-                    target: "freemkv::keysource",
-                    phase = "keyserver_request",
-                    "the key-service worker ended without an answer"
-                );
-                return Err(Error::KeyServiceUnavailable);
-            }
-        }
+    if let Recv::Item(answer) = halt.recv_timeout(answer, Duration::MAX)? {
+        return Ok(answer);
     }
+    tracing::warn!(
+        target: "freemkv::keysource",
+        phase = "keyserver_request",
+        "the key-service worker ended without an answer"
+    );
+    Err(Error::KeyServiceUnavailable)
 }
 
+/// The last agent built, with the address set (sorted, deduped — an order-insensitive SET KEY)
+/// it was pinned to. Reused only when a fresh resolve + SSRF-guard of the host yields the
+/// identical address set: only the pooled TLS connection is reused, never an un-reguarded address.
 type AgentCache = Arc<Mutex<Option<(Vec<SocketAddr>, Arc<ureq::Agent>)>>>;
 
 pub struct OnlineSource {
-    base_url: String,
-    secret: String,
-    /// The last agent built, with the address set (sorted, deduped — an order-insensitive SET
-    /// KEY) it was pinned to. Reused only when a fresh resolve + SSRF-guard of the host yields
-    /// the identical address set, so the anti-rebinding guarantee is untouched: only the pooled
-    /// TLS connection is reused, never a stale, un-reguarded address.
-    agent: AgentCache,
+    service: Endpoint,
     /// KU-K1 (J15): whether the most recent `query` failure was transport-class
     /// (`DecodeReachability::Transport`). Reset on every success.
     last_failure_transport: AtomicBool,
     known: Mutex<Known>,
     /// The UTC day, which ends a host-certificate session; the tests move it.
     utc_day: fn() -> u64,
-    #[cfg(test)]
-    test_net: Option<TestNet>,
 }
 
-// The agent pinned to `pinned`: the cached one when the address SET is unchanged, else a fresh
-// one. Poisoning is recovered from, so one panic cannot fail every later key request.
-fn pinned_agent(
-    cache: &Mutex<Option<(Vec<SocketAddr>, Arc<ureq::Agent>)>>,
-    pinned: Vec<SocketAddr>,
-) -> Arc<ureq::Agent> {
-    let key = {
-        let mut k = pinned.clone();
-        k.sort();
-        k.dedup();
-        k
-    };
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+// The agent pinned to `pinned`: the cached one when the address SET is unchanged, else a fresh one.
+fn pinned_agent(cache: &AgentCache, pinned: Vec<SocketAddr>) -> Arc<ureq::Agent> {
+    let mut key = pinned.clone();
+    key.sort();
+    key.dedup();
+    let mut guard = lock(cache);
     if let Some((cached_key, agent)) = guard.as_ref()
         && *cached_key == key
     {
@@ -855,34 +729,16 @@ impl OnlineSource {
             );
         }
         Self {
-            base_url: to_base_url(&url),
-            secret,
-            agent: Arc::new(Mutex::new(None)),
+            service: Endpoint {
+                base_url: to_base_url(&url),
+                secret,
+                agents: AgentCache::default(),
+                #[cfg(test)]
+                test_net: None,
+            },
             last_failure_transport: AtomicBool::new(false),
             known: Mutex::default(),
             utc_day: today_utc,
-            #[cfg(test)]
-            test_net: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn agent_for(&self, pinned: Vec<SocketAddr>) -> Arc<ureq::Agent> {
-        pinned_agent(&self.agent, pinned)
-    }
-
-    fn known(&self) -> MutexGuard<'_, Known> {
-        self.known.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    // The configured service, as a worker needs it.
-    fn endpoint(&self) -> Endpoint {
-        Endpoint {
-            base_url: self.base_url.clone(),
-            secret: self.secret.clone(),
-            agents: self.agent.clone(),
-            #[cfg(test)]
-            test_net: self.test_net.clone(),
         }
     }
 
@@ -890,7 +746,9 @@ impl OnlineSource {
     fn check_config(&self) -> Result<(), Error> {
         // The requests carry key material and, when configured, a replayable bearer token:
         // never over plaintext.
-        if !self.base_url.starts_with("https://") && http_on_loopback(&self.base_url).is_none() {
+        if !self.service.base_url.starts_with("https://")
+            && http_on_loopback(&self.service.base_url).is_none()
+        {
             tracing::error!(
                 target: "freemkv::keysource",
                 error_code = Error::KeyServiceUrlInvalid.code(),
@@ -900,12 +758,12 @@ impl OnlineSource {
             );
             return Err(Error::KeyServiceUrlInvalid);
         }
-        if !token_is_sendable(&self.secret) {
+        if !token_is_sendable(&self.service.secret) {
             tracing::error!(
                 target: "freemkv::keysource",
                 error_code = Error::KeyServiceTokenInvalid.code(),
-                token_chars = self.secret.chars().count(),
-                bad_chars = self.secret.chars().filter(|c| !c.is_ascii_graphic()).count(),
+                token_chars = self.service.secret.chars().count(),
+                bad_chars = self.service.secret.chars().filter(|c| !c.is_ascii_graphic()).count(),
                 "key-service token holds characters no token has (a space or a non-ASCII \
                  character); the service was NOT asked (paste the token again)"
             );
@@ -919,18 +777,18 @@ impl OnlineSource {
     pub fn test_connection(&self) -> Result<KeyserverAnswer, Error> {
         tracing::info!(
             target: "freemkv::keysource",
-            url_chars = self.base_url.chars().count(),
-            has_token = !self.secret.is_empty(),
-            token_chars = self.secret.len(),
+            url_chars = self.service.base_url.chars().count(),
+            has_token = !self.service.secret.is_empty(),
+            token_chars = self.service.secret.len(),
             "testing the key-service connection"
         );
-        set_decode_reachability(None);
+        set_last_decode_reachability(None);
         self.check_config()?;
-        let (status, answer) = match self.endpoint().get("/v1/status", || true) {
+        let (status, answer) = match self.service.get("/v1/status", || true) {
             Ok(sent) => (http_status(&sent), interpret_status(sent)),
             Err(e) => (None, Err(e)),
         };
-        set_decode_reachability(reachability(status, answer.as_ref().err()));
+        set_last_decode_reachability(reachability(status, answer.as_ref().err()));
         answer
     }
 
@@ -943,9 +801,9 @@ impl OnlineSource {
         halt: &Halt,
     ) -> Result<Vec<UnitKey>, Error> {
         // So that the slot tells of this query only: `None` when nothing was sent.
-        set_decode_reachability(None);
+        set_last_decode_reachability(None);
         // No configured service: nothing to resolve.
-        if self.base_url.is_empty() {
+        if self.service.base_url.is_empty() {
             return Ok(Vec::new());
         }
         self.check_config()?;
@@ -979,9 +837,9 @@ impl OnlineSource {
             phase = "keyserver_request",
             kind = kind.name(),
             samples = n,
-            url_chars = self.base_url.chars().count(),
-            has_token = !self.secret.is_empty(),
-            token_chars = self.secret.len(),
+            url_chars = self.service.base_url.chars().count(),
+            has_token = !self.service.secret.is_empty(),
+            token_chars = self.service.secret.len(),
             "asking the key service about this disc"
         );
         let lookup = Lookup {
@@ -999,7 +857,7 @@ impl OnlineSource {
         };
         // "Reachability is recorded on the caller's thread, and only when the
         // worker's result arrives" (stop-design-v5 §2.7); on a Stop, nothing is.
-        set_decode_reachability(reachability);
+        set_last_decode_reachability(reachability);
         answer
     }
 
@@ -1010,7 +868,7 @@ impl OnlineSource {
         // KU-K1 (J15): a PEEK at the slot, never a `take`: a caller downstream of `resolve` (the
         // server) still reads the same verdict once.
         let transport = result.is_err()
-            && LAST_DECODE_REACHABILITY.with(|c| c.get()) == Some(DecodeReachability::Transport);
+            && LAST_DECODE_REACHABILITY.get() == Some(DecodeReachability::Transport);
         self.last_failure_transport
             .store(transport, Ordering::Relaxed);
         result
@@ -1040,7 +898,7 @@ struct Endpoint {
 impl Endpoint {
     // Resolve + SSRF-guard the host just before the request and pin the validated addresses, so
     // a DNS rebind after config time can't redirect it to an internal host. Also the base URL.
-    fn guarded_agent(&self) -> Result<(Arc<ureq::Agent>, &str), GuardFail> {
+    fn guarded_agent(&self) -> Result<(Arc<ureq::Agent>, &str), KeyserverUrlRejection> {
         #[cfg(test)]
         let guarded = match &self.test_net {
             Some(t) => (t.resolve)(),
@@ -1063,8 +921,7 @@ impl Endpoint {
             );
             g
         };
-        // The reason's text names the address, so it goes no further.
-        let pinned = guarded.map_err(|(fail, _)| fail)?;
+        let pinned = guarded?;
         #[cfg(test)]
         if let Some(t) = &self.test_net {
             let agent = Arc::new(hardened_agent_with(pinned, t.idle));
@@ -1098,7 +955,7 @@ impl Endpoint {
         let (agent, base_url) = match self.guarded_agent() {
             Ok(ready) => ready,
             // Did-not-RESOLVE is the service unreachable, not a bad URL.
-            Err(GuardFail::Unreachable) => {
+            Err(rejection) if rejection.is_temporary() => {
                 let err = Error::KeyServiceHostNotFound;
                 tracing::warn!(
                     target: "freemkv::keysource",
@@ -1110,7 +967,7 @@ impl Endpoint {
                 );
                 return Err(err);
             }
-            Err(GuardFail::Config) => {
+            Err(_) => {
                 // THAT the URL was rejected, never WHY (the message names the address).
                 let err = Error::KeyServiceUrlInvalid;
                 tracing::error!(
@@ -1188,7 +1045,7 @@ fn interpret_status(sent: Sent) -> Result<KeyserverAnswer, Error> {
         target: "freemkv::keysource",
         phase = "keyserver_request",
         http_status = status,
-        elapsed_ms = on_wire(|_| ()).elapsed_ms(),
+        elapsed_ms = WIRE.get().elapsed_ms(),
         ?answer,
         "key-service test answered"
     );
@@ -1213,17 +1070,22 @@ fn http_status(sent: &Sent) -> Option<u16> {
     sent.as_ref().ok().map(|r| r.status().as_u16())
 }
 
-fn reachability(status: Option<u16>, failure: Option<&Error>) -> Option<DecodeReachability> {
-    match failure {
-        // An answer that stops half way is none.
-        Some(
-            Error::KeyServiceHostNotFound
+// Whether `failure` says that no whole HTTP answer came: one that stops half way is none.
+fn is_no_answer(failure: &Error) -> bool {
+    matches!(
+        failure,
+        Error::KeyServiceHostNotFound
             | Error::KeyServiceTls
             | Error::KeyServiceTimeout
-            | Error::KeyServiceUnavailable,
-        ) => Some(DecodeReachability::Transport),
-        _ => status.map(DecodeReachability::Status),
+            | Error::KeyServiceUnavailable
+    )
+}
+
+fn reachability(status: Option<u16>, failure: Option<&Error>) -> Option<DecodeReachability> {
+    if failure.is_some_and(is_no_answer) {
+        return Some(DecodeReachability::Transport);
     }
+    status.map(DecodeReachability::Status)
 }
 
 thread_local! {
@@ -1234,22 +1096,17 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn set_decode_reachability(outcome: Option<DecodeReachability>) {
-    LAST_DECODE_REACHABILITY.with(|c| c.set(outcome));
-}
-
 /// Take — read and clear — the reachability of the most recent key request made ON THIS
 /// THREAD. `None` if there was none since the last take, nothing was sent, or the head of the
 /// answer could not be read.
 pub fn take_last_decode_reachability() -> Option<DecodeReachability> {
-    LAST_DECODE_REACHABILITY.with(std::cell::Cell::take)
+    LAST_DECODE_REACHABILITY.take()
 }
 
-/// Set this thread's reachability slot, as a real key request would. Test hook (feature
-/// `test-hooks`): lets a caller test its [`take_last_decode_reachability`] handling offline.
-#[cfg(any(test, feature = "test-hooks"))]
+/// Set this thread's reachability slot, as every key request does. Exported with the feature
+/// `test-hooks`: lets a caller test its [`take_last_decode_reachability`] handling offline.
 pub fn set_last_decode_reachability(outcome: Option<DecodeReachability>) {
-    set_decode_reachability(outcome);
+    LAST_DECODE_REACHABILITY.set(outcome);
 }
 
 // The operator action an HTTP status implies, as PROTOCOL.md lists them: 401/403 fix the token,
@@ -1266,7 +1123,7 @@ fn classify_http_status(code: u16) -> Error {
 // Logs an HTTP status that is a failure of the service, and returns its error.
 fn http_failure(code: u16) -> Error {
     let err = classify_http_status(code);
-    let wire = on_wire(|_| ());
+    let wire = WIRE.get();
     tracing::warn!(
         target: "freemkv::keysource",
         phase = "keyserver_request",
@@ -1357,7 +1214,7 @@ fn failure_label(e: &ureq::Error) -> String {
 
 // Logs a request that got no whole HTTP answer, and returns its error.
 fn send_failure(e: &ureq::Error) -> Error {
-    let wire = on_wire(|_| ());
+    let wire = WIRE.get();
     let err = classify_send_error(e, wire);
     let stage = if matches!(err, Error::KeyServiceUrlInvalid) {
         "building the request (nothing was sent)"
@@ -1486,7 +1343,7 @@ impl CertRequest {
 impl Drop for CertRequest {
     fn drop(&mut self) {
         let outcome = std::mem::replace(&mut self.outcome, CertOutcome::NotSent);
-        let mut sessions = HOST_CERTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sessions = lock(&HOST_CERTS);
         if let Some(session) = sessions.get_mut(&self.key) {
             session.state = match &outcome {
                 CertOutcome::NotSent => CertState::Idle,
@@ -1521,7 +1378,7 @@ fn cert_turn(key: &CertKey, utc_day: fn() -> u64) -> CertTurn {
         unanswered: false,
         state: CertState::Idle,
     };
-    let mut sessions = HOST_CERTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sessions = lock(&HOST_CERTS);
     let session = sessions.entry(key.clone()).or_insert_with(new_session);
     if session.day != today && !matches!(session.state, CertState::InFlight(_)) {
         *session = new_session();
@@ -1551,24 +1408,8 @@ fn start_cert_request(
     deadline: Instant,
 ) -> Result<bool, Error> {
     let host = slot_host(&endpoint.base_url);
-    let slot = loop {
-        halt.check()?;
-        if let Some(slot) = try_query_slot(&host) {
-            break slot;
-        }
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
-        std::thread::sleep(WORKER_POLL_SLICE);
-    };
-    let spawned = std::thread::Builder::new()
-        .name("keysource-cert".into())
-        .spawn(move || {
-            // Held until the worker ends on its own, even after every caller has gone.
-            let _slot = slot;
-            request.run(&endpoint);
-        });
-    Ok(spawned.is_ok())
+    let slot = poll(halt, Some(deadline), || Slot::take(&QUERY_INFLIGHT, &host))?;
+    Ok(slot.is_some_and(|slot| slot.spawn("keysource-cert", move || request.run(&endpoint))))
 }
 
 // Asks `endpoint` for a certificate, on the worker, and says what the answer means for the
@@ -1578,13 +1419,9 @@ fn fetch_host_cert(endpoint: &Endpoint, may_send: impl FnOnce() -> bool) -> Cert
     match answer.and_then(interpret_host_cert) {
         Ok(cert) => CertOutcome::Settled(cert),
         Err(Error::Halted) => CertOutcome::NotSent,
-        Err(
-            Error::KeyServiceHostNotFound
-            | Error::KeyServiceTls
-            | Error::KeyServiceTimeout
-            | Error::KeyServiceUnavailable
-            | Error::KeyServiceServerError,
-        ) => CertOutcome::Unanswered,
+        Err(e) if is_no_answer(&e) || matches!(e, Error::KeyServiceServerError) => {
+            CertOutcome::Unanswered
+        }
         Err(_) => CertOutcome::Settled(None),
     }
 }
@@ -1615,7 +1452,7 @@ fn interpret_host_cert(sent: Sent) -> Result<Option<HostCert>, Error> {
         target: "freemkv::keysource",
         phase = "keyserver_hostcert",
         http_status = resp.status().as_u16(),
-        elapsed_ms = on_wire(|_| ()).elapsed_ms(),
+        elapsed_ms = WIRE.get().elapsed_ms(),
         "{}",
         match &cert {
             Some(_) => "certificate received",
@@ -1639,24 +1476,21 @@ fn parse_host_cert(body: &[u8]) -> Option<HostCert> {
     })
 }
 
-// `N` bytes from exactly `2 * N` hex digits. The length is checked first because the shared
-// parser also takes a `0x` prefix and white space.
 fn hex_field<const N: usize>(json: &serde_json::Value, name: &str) -> Option<[u8; N]> {
-    let hex = json.get(name)?.as_str()?;
-    if hex.len() != 2 * N {
-        return None;
-    }
-    libfreemkv::hex::parse_hex_fixed::<N>(hex)
+    exact_hex(json.get(name)?.as_str()?)
 }
 
 impl OnlineSource {
     // The session's certificate, asked for if need be, waiting `limit` at most. The worker
     // stores the answer, so a caller that leaves early does not cause a second request.
     fn host_cert_within(&self, halt: &Halt, limit: Duration) -> Result<Option<HostCert>, Error> {
-        if self.base_url.is_empty() || self.secret.is_empty() || self.check_config().is_err() {
+        if self.service.base_url.is_empty()
+            || self.service.secret.is_empty()
+            || self.check_config().is_err()
+        {
             return Ok(None);
         }
-        let key = (self.base_url.clone(), self.secret.clone());
+        let key = (self.service.base_url.clone(), self.service.secret.clone());
         let deadline = Instant::now() + limit;
         loop {
             halt.check()?;
@@ -1667,7 +1501,7 @@ impl OnlineSource {
             let _waiter = CertWaiter::on(&flight);
             let asked_here = request.is_some();
             if let Some(request) = request
-                && !start_cert_request(request, self.endpoint(), halt, deadline)?
+                && !start_cert_request(request, self.service.clone(), halt, deadline)?
             {
                 return Ok(None);
             }
@@ -1687,21 +1521,15 @@ fn wait_for_cert(
     halt: &Halt,
     deadline: Instant,
 ) -> Result<Option<CertOutcome>, Error> {
-    loop {
-        halt.check()?;
-        if let Some(outcome) = flight.outcome.get() {
-            return Ok(Some(outcome.clone()));
-        }
-        if Instant::now() >= deadline {
-            tracing::info!(
-                target: "freemkv::keysource",
-                phase = "keyserver_hostcert",
-                "no host certificate from the key service in time; going on without it"
-            );
-            return Ok(None);
-        }
-        std::thread::sleep(WORKER_POLL_SLICE);
+    let outcome = poll(halt, Some(deadline), || flight.outcome.get().cloned())?;
+    if outcome.is_none() {
+        tracing::info!(
+            target: "freemkv::keysource",
+            phase = "keyserver_hostcert",
+            "no host certificate from the key service in time; going on without it"
+        );
     }
+    Ok(outcome)
 }
 
 impl KeySource for OnlineSource {

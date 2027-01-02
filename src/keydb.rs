@@ -9,23 +9,24 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
+use std::time::{Duration, SystemTime};
 
-use crate::uks_from_vuk;
-use libfreemkv::aacs::derive::{derive_media_key_from_dk, derive_media_key_from_pk, derive_vuk};
+use libfreemkv::aacs::derive::{
+    decrypt_unit_key, derive_media_key_from_dk, derive_media_key_from_pk, derive_vuk,
+};
 use libfreemkv::aacs::trace::{KeyNode, MatchedEntry};
-use libfreemkv::aacs::types::{DeviceKey, HostCert, MediaKey, UnitKey, Vid};
+use libfreemkv::aacs::types::{DeviceKey, HostCert, UnitKey, Vid};
+use libfreemkv::halt::{Recv, WAIT_SLICE};
 use libfreemkv::keysource::{ResolveCtx, UnitKeyResolution};
 use libfreemkv::{Error, Halt, KeySource};
 
-use crate::keydb_format::{DiscEntry, KeyDb, ParseStats, rank_host_certs};
+use crate::keydb_format::{
+    DiscEntry, KeyDb, MAX_KEYDB_BYTES, ParseStats, is_parseable_entry_line, rank_host_certs,
+};
 use crate::keydb_index::{KeydbIndex, Lookup};
-use crate::online::WORKER_POLL_SLICE;
-// Decompression-bomb cap on decompressed keydb size: a tiny zip/gz could
-// inflate to GiB and OOM the refresh thread. Same constant `KeyDb::load`
-// uses on-disk, defined once in keydb_format so the two can't drift.
-use crate::keydb_format::MAX_KEYDB_BYTES;
+use crate::lock;
 
 /// Result of a KEYDB save/update -- path written, entry count, and byte size.
 #[derive(Debug)]
@@ -37,7 +38,7 @@ pub struct UpdateResult {
 
 // Widest observed granularity of a filesystem's stored mtime (HFS+, many container/network
 // filesystems record whole seconds); 2 s leaves rounding room.
-const MTIME_GRANULARITY: std::time::Duration = std::time::Duration::from_secs(2);
+const MTIME_GRANULARITY: Duration = Duration::from_secs(2);
 
 // The identity of the keydb file a cache entry was parsed from. `(len, modified)` alone is not
 // an identity; `dev`+`ino` plus CacheEntry::is_settled close the gap.
@@ -49,7 +50,7 @@ struct FileStamp {
     /// where unavailable.
     ino: u64,
     len: u64,
-    modified: Option<std::time::SystemTime>,
+    modified: Option<SystemTime>,
 }
 
 impl FileStamp {
@@ -85,7 +86,7 @@ struct CacheEntry {
     stamp: FileStamp,
     /// Wall-clock time at which `stamp` was read off the open handle. The whole
     /// point of storing it is [`Self::is_settled`].
-    stamped_at: std::time::SystemTime,
+    stamped_at: SystemTime,
     index: Arc<KeydbIndex>,
 }
 
@@ -93,7 +94,7 @@ impl CacheEntry {
     // Require a settled identity before reusing a cached parse: coarse mtimes can hide
     // in-place edits within one timestamp tick. Missing/future mtimes use the age of
     // the observation; inode identity detects atomic replacement.
-    fn is_settled(&self, granularity: std::time::Duration) -> bool {
+    fn is_settled(&self, granularity: Duration) -> bool {
         match self
             .stamp
             .modified
@@ -106,20 +107,22 @@ impl CacheEntry {
             // No mtime (mtime-less FS) or a future mtime (clock skew): `duration_since`
             // yields None, so the mtime can't discriminate change — settle via inode
             // identity once this observation has itself aged past the granularity.
-            None => std::time::SystemTime::now()
+            None => SystemTime::now()
                 .duration_since(self.stamped_at)
                 .is_ok_and(|age| age >= granularity),
         }
     }
 }
 
+// (dev, ino, birth time where the filesystem records one) of a stream's path when it was read: one
+// recreated there is read afresh, even when it reuses the inode.
+type StreamId = (u64, u64, Option<SystemTime>);
+
 // The one read of a keydb at a path that cannot be seeked (pipe, FIFO), made on its own thread
 // and shared by every lookup. The stream is gone once read, so the whole parse, or the read's
 // failure, is kept for later lookups.
 struct StreamRead {
-    // (dev, ino, birth time where the filesystem records one) of the path when it was read:
-    // a stream recreated there is read afresh, even when it reuses the inode.
-    id: (u64, u64, Option<std::time::SystemTime>),
+    id: StreamId,
     // `None` while the read is running.
     outcome: Mutex<Option<StreamOutcome>>,
     finished: Condvar,
@@ -131,10 +134,7 @@ struct StreamOutcome {
 }
 
 impl StreamRead {
-    fn start(
-        id: (u64, u64, Option<std::time::SystemTime>),
-        path: &Path,
-    ) -> std::io::Result<Arc<Self>> {
+    fn start(id: StreamId, path: &Path) -> std::io::Result<Arc<Self>> {
         let read = Arc::new(Self {
             id,
             outcome: Mutex::new(None),
@@ -153,7 +153,7 @@ impl StreamRead {
                             "the keydb reader panicked".into(),
                         )),
                     });
-                *worker.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                *lock(&worker.outcome) = Some(outcome);
                 worker.finished.notify_all();
             })?;
         Ok(read)
@@ -161,16 +161,14 @@ impl StreamRead {
 
     // A failed open consumed nothing, so the next lookup may try again.
     fn is_retryable(&self) -> bool {
-        self.outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        lock(&self.outcome)
             .as_ref()
             .is_some_and(|outcome| !outcome.opened)
     }
 
     // Wait for the read to end, or for `halt`. A stopped wait leaves the read running.
     fn wait(&self, halt: Option<&Halt>) -> std::io::Result<(Arc<KeyDb>, ParseStats)> {
-        let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        let mut outcome = lock(&self.outcome);
         loop {
             if let Some(done) = outcome.as_ref() {
                 return done
@@ -182,14 +180,14 @@ impl StreamRead {
                 Some(halt) if halt.is_cancelled() => return Err(Error::Halted.into()),
                 Some(_) => {
                     self.finished
-                        .wait_timeout(outcome, WORKER_POLL_SLICE)
-                        .unwrap_or_else(|e| e.into_inner())
+                        .wait_timeout(outcome, WAIT_SLICE)
+                        .unwrap_or_else(PoisonError::into_inner)
                         .0
                 }
                 None => self
                     .finished
                     .wait(outcome)
-                    .unwrap_or_else(|e| e.into_inner()),
+                    .unwrap_or_else(PoisonError::into_inner),
             };
         }
     }
@@ -197,18 +195,13 @@ impl StreamRead {
 
 impl StreamOutcome {
     fn read(path: &Path) -> Self {
-        let failed = |e: std::io::Error| (e.kind(), e.to_string());
-        match std::fs::File::open(path) {
-            Ok(file) => Self {
-                opened: true,
-                db: KeyDb::load_counted(file, path)
-                    .map(|(db, stats)| (Arc::new(db), stats))
-                    .map_err(failed),
-            },
-            Err(e) => Self {
-                opened: false,
-                db: Err(failed(e)),
-            },
+        let file = std::fs::File::open(path);
+        Self {
+            opened: file.is_ok(),
+            db: file
+                .and_then(|file| KeyDb::load_counted(file, path))
+                .map(|(db, stats)| (Arc::new(db), stats))
+                .map_err(|e| (e.kind(), e.to_string())),
         }
     }
 }
@@ -249,7 +242,7 @@ struct Inner {
     parses: AtomicUsize,
     // The `G` of CacheEntry::is_settled, as a field so tests can isolate the two staleness
     // discriminators one at a time (0 vs. a huge duration).
-    mtime_granularity: std::time::Duration,
+    mtime_granularity: Duration,
     // Corruption summaries emitted (see emit_parse_stats). Same rationale as
     // `parses`: avoids pulling a `tracing` subscriber into dev-dependencies.
     warnings: AtomicUsize,
@@ -273,8 +266,8 @@ impl Inner {
     }
 
     fn invalidate(&self) {
-        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *lock(&self.cache) = None;
+        *lock(&self.stream) = None;
     }
 }
 
@@ -286,11 +279,7 @@ static SHARED: LazyLock<Mutex<HashMap<PathBuf, Arc<Inner>>>> = LazyLock::new(Def
 // The shared source registered for `path`, if any. The registry lock is released on return,
 // so callers never hold it while taking a cache lock.
 fn shared_inner(path: &Path) -> Option<Arc<Inner>> {
-    SHARED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        .cloned()
+    lock(&SHARED).get(path).cloned()
 }
 
 impl KeydbSource {
@@ -312,7 +301,7 @@ impl KeydbSource {
     /// shared cache; a pipe or FIFO is read once. Use it for lookups (per-acquire key
     /// sources, scan-time host certs); writers can keep using [`Self::new`].
     pub fn shared(path: impl Into<PathBuf>) -> Self {
-        let mut registry = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut registry = lock(&SHARED);
         let inner = registry
             .entry(path.into())
             .or_insert_with_key(|p| Arc::new(Inner::new(p.clone())))
@@ -323,7 +312,7 @@ impl KeydbSource {
     // Log the parser's rejection summary and count the emission — the count
     // is the only way to assert, without a `tracing` dev-dependency, that the
     // corruption warning is NOT swallowed by the cache. See `cached_index`.
-    fn emit_parse_stats(&self, stats: &crate::keydb_format::ParseStats) {
+    fn emit_parse_stats(&self, stats: &ParseStats) {
         if stats.log() {
             self.inner.warnings.fetch_add(1, Ordering::Relaxed);
         }
@@ -340,7 +329,7 @@ impl KeydbSource {
     /// Test-only: override the settle window (see the field's doc). Only on a fresh,
     /// unshared source: not one from [`Self::shared`], not one already cloned.
     #[cfg(test)]
-    fn with_mtime_granularity(mut self, g: std::time::Duration) -> Self {
+    fn with_mtime_granularity(mut self, g: Duration) -> Self {
         Arc::get_mut(&mut self.inner)
             .expect("with_mtime_granularity needs a fresh, unshared source")
             .mtime_granularity = g;
@@ -366,7 +355,7 @@ impl KeydbSource {
         let stamp = FileStamp::of(&meta);
         let id = (stamp.dev, stamp.ino, meta.created().ok());
         let read = {
-            let mut kept = inner.stream.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kept = lock(&inner.stream);
             match kept.as_ref() {
                 Some(read) if read.id == id && !read.is_retryable() => read.clone(),
                 _ => {
@@ -397,29 +386,10 @@ impl KeydbSource {
         std::thread::Builder::new()
             .name("keysource-keydb".into())
             .spawn(move || tx.send(read(&source, Some(&stop))))?;
-        loop {
-            if halt.is_cancelled() {
-                return Err(Error::Halted.into());
-            }
-            match rx.recv_timeout(WORKER_POLL_SLICE) {
-                Ok(answer) => return answer,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(std::io::Error::other("the keydb reader panicked"));
-                }
-            }
+        match halt.recv_timeout(&rx, Duration::MAX)? {
+            Recv::Item(answer) => answer,
+            _ => Err(std::io::Error::other("the keydb reader panicked")),
         }
-    }
-
-    // Every host cert in the keydb, best first; `halt` ends the wait for the file.
-    fn ranked_host_certs(&self, halt: Option<&Halt>) -> std::io::Result<Vec<HostCert>> {
-        self.stoppable(halt, |source, halt| {
-            if let Some(db) = source.stream_db(halt)? {
-                return Ok(db.host_certs_ranked());
-            }
-            let (index, _) = source.cached_index()?;
-            Ok(rank_host_certs(&index.keys.host_certs))
-        })
     }
 
     // The keydb index, from cache when unchanged (errors mirror KeyDb::load), plus the open
@@ -429,38 +399,29 @@ impl KeydbSource {
         let inner = &*self.inner;
         let file = std::fs::File::open(&inner.path)?;
         let stamp = FileStamp::of(&file.metadata()?);
-        let stamped_at = std::time::SystemTime::now();
-        // Fast path: a settled cache hit under a brief lock (stamp compare +
-        // Arc clone). Re-emit the rejection summary on EVERY hit — a hit skips
-        // the parse, else a corrupt keydb warns once then serves silently.
-        {
-            let guard = inner.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.as_ref()
-                && entry.stamp == stamp
-                && entry.is_settled(inner.mtime_granularity)
-            {
-                self.emit_parse_stats(&entry.index.stats);
-                return Ok((entry.index.clone(), file));
-            }
-        }
-        // Miss: index the ~62 MiB file OUTSIDE the lock so a rebuild can't stall
-        // every other worker. Stamp (fstat) and bytes still come from the ONE
-        // open handle, preserving the one-open-one-identity invariant.
-        let index = Arc::new(KeydbIndex::build(&file, &inner.path)?);
-        // Re-acquire and double-check: a peer may have installed the same
-        // settled stamp while we parsed — adopt theirs and drop our redundant
-        // parse rather than racing a lost update.
-        let mut guard = inner.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.as_ref()
-            && entry.stamp == stamp
-            && entry.is_settled(inner.mtime_granularity)
-        {
+        let stamped_at = SystemTime::now();
+        // Re-emit the rejection summary on EVERY hit — a hit skips the parse, else a corrupt
+        // keydb warns once then serves silently.
+        let cached = |cache: &Option<CacheEntry>| {
+            let entry = cache.as_ref().filter(|entry| {
+                entry.stamp == stamp && entry.is_settled(inner.mtime_granularity)
+            })?;
             self.emit_parse_stats(&entry.index.stats);
-            return Ok((entry.index.clone(), file));
+            Some(entry.index.clone())
+        };
+        if let Some(index) = cached(&lock(&inner.cache)) {
+            return Ok((index, file));
+        }
+        // Miss: index the ~62 MiB file OUTSIDE the lock so a rebuild can't stall every other
+        // worker. A peer may have installed the same settled stamp meanwhile: adopt theirs.
+        let index = Arc::new(KeydbIndex::build(&file, &inner.path)?);
+        let mut cache = lock(&inner.cache);
+        if let Some(index) = cached(&cache) {
+            return Ok((index, file));
         }
         self.emit_parse_stats(&index.stats);
         inner.parses.fetch_add(1, Ordering::Relaxed);
-        *guard = Some(CacheEntry {
+        *cache = Some(CacheEntry {
             stamp,
             stamped_at,
             index: index.clone(),
@@ -487,7 +448,7 @@ impl KeydbSource {
 
     // Drop the cache if it still holds `stale` (a peer may already have replaced it).
     fn drop_cached(&self, stale: &Arc<KeydbIndex>) {
-        let mut guard = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock(&self.inner.cache);
         if guard
             .as_ref()
             .is_some_and(|entry| Arc::ptr_eq(&entry.index, stale))
@@ -497,7 +458,7 @@ impl KeydbSource {
     }
 
     // Resolve `ctx` against the keydb file (see `resolve_entry`).
-    fn resolve_indexed(&self, ctx: &dyn ResolveCtx) -> std::io::Result<KeydbResolution> {
+    fn resolve_indexed(&self, ctx: &dyn ResolveCtx) -> std::io::Result<UnitKeyResolution> {
         let hash = ctx.disc_hash().to_string();
         let read = self.stoppable(ctx.halt(), move |source, halt| {
             Ok(match source.stream_db(halt)? {
@@ -598,7 +559,7 @@ impl KeydbSource {
             // Mirror KeyDb::parse by running the same parsers, not a prefix check: a
             // right-prefix row with bad hex / short cert parses to nothing, so a prefix count
             // let junk past `entries > 0`.
-            .filter(|l| crate::keydb_format::is_parseable_entry_line(l))
+            .filter(|l| is_parseable_entry_line(l))
             .count();
 
         if entries == 0 {
@@ -633,39 +594,8 @@ impl KeydbSource {
         self.save(&bytes)
     }
 
-    /// The host certificate(s) in this keydb — the second kind of data the one
-    /// keydb file holds (alongside decryption keys). The app passes these to the
-    /// live-drive scan as `DriveCredentials` for the AACS handshake. Empty if
-    /// the keydb is missing/unreadable or carries no host cert.
-    ///
-    /// Best first ([`crate::KeyDb::host_certs_ranked`]): this is what the scan-options
-    /// builder hands the live-drive handshake as `DriveCredentials`.
-    pub fn host_certs(&self) -> Vec<HostCert> {
-        // With no token there is no Stop to report.
-        self.host_certs_or_halted(None).unwrap_or_default()
-    }
-
-    // `host_certs` under `halt`. A keydb that cannot be used is logged, never invisible, and
-    // yields no certificate; only a Stop is an error.
-    fn host_certs_or_halted(&self, halt: Option<&Halt>) -> Result<Vec<HostCert>, Error> {
-        match self.ranked_host_certs(halt) {
-            Ok(certs) => Ok(certs),
-            Err(e) => match self.load_failure(&e) {
-                Some(Error::Halted) => Err(Error::Halted),
-                _ => Ok(Vec::new()),
-            },
-        }
-    }
-
-    // Return terminal Unit Keys from a parsed keydb without I/O.
-    // CPS unit numbers are one-based; the returned vector uses zero-based indexes.
-    #[cfg(test)]
-    fn unit_keys_from(db: &KeyDb, ctx: &dyn ResolveCtx) -> Vec<UnitKey> {
-        Self::resolve_from(db, ctx).keys
-    }
-
     // `resolve_entry` over a whole parsed `KeyDb` (a streamed keydb, and the unit tests).
-    fn resolve_from(db: &KeyDb, ctx: &dyn ResolveCtx) -> KeydbResolution {
+    fn resolve_from(db: &KeyDb, ctx: &dyn ResolveCtx) -> UnitKeyResolution {
         Self::resolve_entry(
             db.find_disc(ctx.disc_hash()),
             db.disc_entries.len(),
@@ -684,11 +614,14 @@ impl KeydbSource {
         processing_keys: &[[u8; 16]],
         device_keys: &[DeviceKey],
         ctx: &dyn ResolveCtx,
-    ) -> KeydbResolution {
+    ) -> UnitKeyResolution {
         // Per-disc hit (most specific); the lookup normalized the hash form. Without a match
         // there is no per-disc anchor, so the global PK/DK pools are never consulted.
         let Some(entry) = entry else {
-            return KeydbResolution::miss(entries_loaded);
+            return UnitKeyResolution {
+                store_entries: Some(entries_loaded),
+                ..Default::default()
+            };
         };
 
         // UNION every source of terminal keys, then dedup — never first-hit, since a stored
@@ -724,76 +657,51 @@ impl KeydbSource {
         // The disc's encrypted title keys (from Unit_Key_RO.inf). Empty when
         // the scan captured none, in which case only the stored list (1)
         // contributes.
-        let enc_title_keys = match ctx.enc_title_keys() {
-            Ok(k) => k,
-            Err(e) => {
-                // Mirror online.rs: surface the read failure, then fall back to
-                // empty (only the stored unit-key list can contribute).
-                tracing::warn!(
-                    target: "freemkv::keysource",
-                    error = %e,
-                    "keydb: disc encrypted title keys unreadable; deriving without them"
-                );
-                &[]
-            }
-        };
+        let enc_title_keys = ctx.enc_title_keys().unwrap_or_else(|e| {
+            tracing::warn!(
+                target: "freemkv::keysource",
+                error = %e,
+                "keydb: disc encrypted title keys unreadable; deriving without them"
+            );
+            &[]
+        });
+        let vid = ctx.vid().or_else(|| entry.vid.map(Vid));
 
         // Why the keyless derivation could not finish, for the trace's miss
         // path. `None` once any key lands (or when there was no material to try).
         let mut miss_reason: Option<KeyNode> = None;
 
         if !enc_title_keys.is_empty() {
-            // VUK path, else MK path (stored/PK/DK) → VUK.
-            let derived = if let Some(vuk) = entry.vuk {
-                let mut derived = uks_from_vuk(&vuk, enc_title_keys);
+            let mut boil = |vuk: &[u8; 16]| keys.extend(uks_from_vuk(vuk, enc_title_keys));
+            if let Some(vuk) = entry.vuk {
+                boil(&vuk);
                 // A stored VUK can be wrong and nothing here can tell, so the stored Media
                 // Key's follows it (two AES steps). The PK and DK pools' MKB walk does not.
-                let vid = ctx.vid().or_else(|| entry.vid.map(Vid));
                 if let (Some(mk), Some(vid)) = (entry.media_key, vid) {
-                    derived.extend(uks_from_vuk(&derive_vuk(&mk, &vid.0), enc_title_keys));
+                    boil(&derive_vuk(&mk, &vid.0));
                 }
-                derived
             } else {
-                let vid = ctx.vid().or_else(|| entry.vid.map(Vid));
-                let mkb = match ctx.mkb() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        // Mirror online.rs: log the failure, then fall back to
-                        // empty (PK/DK derivation may then find no Media Key).
-                        tracing::warn!(
-                            target: "freemkv::keysource",
-                            error = %e,
-                            "keydb: disc MKB unreadable; media-key derivation may fail"
-                        );
-                        &[]
-                    }
-                };
-                let mk: Option<MediaKey> = entry
+                let mkb = ctx.mkb().unwrap_or_else(|e| {
+                    // PK/DK derivation may then find no Media Key.
+                    tracing::warn!(
+                        target: "freemkv::keysource",
+                        error = %e,
+                        "keydb: disc MKB unreadable; media-key derivation may fail"
+                    );
+                    &[]
+                });
+                // The DK pool is the real Subset-Difference MKB walk.
+                let mk = entry
                     .media_key
-                    .map(MediaKey)
-                    .or_else(|| derive_media_key_from_pk(mkb, processing_keys).map(MediaKey))
-                    // DK pool: the real Subset-Difference MKB walk. No VID at the MK
-                    // step (it enters at the VUK step below); the VID guard follows.
-                    .or_else(|| derive_media_key_from_dk(mkb, device_keys).map(MediaKey));
+                    .or_else(|| derive_media_key_from_pk(mkb, processing_keys))
+                    .or_else(|| derive_media_key_from_dk(mkb, device_keys));
                 match (mk, vid) {
-                    // VUK = derive_vuk(MK, VID), then boil the disc's encrypted
-                    // title keys to the terminal Unit Keys.
-                    (Some(mk), Some(vid)) => {
-                        uks_from_vuk(&derive_vuk(&mk.0, &vid.0), enc_title_keys)
-                    }
-                    // Locked VID-per-path rule: an MK with no VID cannot derive.
+                    (Some(mk), Some(vid)) => boil(&derive_vuk(&mk, &vid.0)),
                     // De-conflate the two reasons so the trace can say WHICH.
-                    (Some(_), None) => {
-                        miss_reason = Some(KeyNode::NoVid);
-                        Vec::new()
-                    }
-                    (None, _) => {
-                        miss_reason = Some(KeyNode::NoDerivableKey);
-                        Vec::new()
-                    }
+                    (Some(_), None) => miss_reason = Some(KeyNode::NoVid),
+                    (None, _) => miss_reason = Some(KeyNode::NoDerivableKey),
                 }
-            };
-            keys.extend(derived);
+            }
         }
 
         // Unique by key value, first occurrence wins (stored numbering kept).
@@ -809,7 +717,7 @@ impl KeydbSource {
             has_media_key: entry.media_key.is_some(),
             has_keydb_vid: entry.vid.is_some(),
             enc_title_keys_len: enc_title_keys.len(),
-            vid_available: ctx.vid().is_some() || entry.vid.is_some(),
+            vid_available: vid.is_some(),
         };
 
         // On a match with no key: carry the specific reason if we have one, else
@@ -820,40 +728,22 @@ impl KeydbSource {
             _ => Vec::new(),
         };
 
-        KeydbResolution {
+        UnitKeyResolution {
             keys,
             matched: true,
-            shape: Some(shape),
             miss_path,
-            entries_loaded,
+            matched_entry: Some(shape),
+            store_entries: Some(entries_loaded),
         }
     }
 }
 
-// The de-conflated result of a keydb lookup: keys plus enough context that a
-// MATCHED-but-underivable disc is reported distinctly from a true miss. See
-// [`KeydbSource::resolve_from`] and issue #46.
-struct KeydbResolution {
-    keys: Vec<UnitKey>,
-    matched: bool,
-    shape: Option<MatchedEntry>,
-    miss_path: Vec<KeyNode>,
-    // Per-disc entries loaded in the keydb — named in a true-miss verdict so a
-    // reporter can confirm a wrong-pressing (`… not in keydb (N entries loaded)`).
-    entries_loaded: usize,
-}
-
-impl KeydbResolution {
-    // A true miss: the disc hash was not in the keydb at all.
-    fn miss(entries_loaded: usize) -> Self {
-        Self {
-            keys: Vec::new(),
-            matched: false,
-            shape: None,
-            miss_path: Vec::new(),
-            entries_loaded,
-        }
-    }
+// VUK -> the disc's terminal Unit Keys, by position.
+fn uks_from_vuk(vuk: &[u8; 16], enc_title_keys: &[[u8; 16]]) -> Vec<UnitKey> {
+    (0..)
+        .zip(enc_title_keys)
+        .map(|(i, enc)| UnitKey::new(i, decrypt_unit_key(vuk, enc)))
+        .collect()
 }
 
 /// Read a decompressed stream into a `String` with a hard size ceiling.
@@ -891,24 +781,30 @@ fn extract_zip(data: &[u8]) -> Result<String, Error> {
     Err(Error::KeydbInvalid)
 }
 
+fn write_error(path: &Path) -> Error {
+    Error::KeydbWrite {
+        path: path.display().to_string(),
+    }
+}
+
+// Logs why the keydb at `path` was not written, and returns its error.
+fn write_failed(path: &Path, e: &std::io::Error, what: &str) -> Error {
+    tracing::warn!(error = %e, path = %path.display(), "{what}");
+    write_error(path)
+}
+
 // Write `text` to `path` crash-safely (temp file, fsync, atomic rename) so an interrupted
 // update never leaves a half-written keydb.
 fn write_atomic(path: &Path, text: &str) -> Result<(), Error> {
-    let werr = || Error::KeydbWrite {
-        path: path.display().to_string(),
-    };
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| {
-            tracing::warn!(error = %e, path = %path.display(), "keydb dir create failed");
-            werr()
-        })?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| write_failed(path, &e, "keydb dir create failed"))?;
     }
-    use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     // Pid alone repeats across restarts (fixed PID 1 in containers) and the
     // counter restarts at 0, so add the wall-clock nanos to make names unique
     // across processes and restarts.
-    let nanos = std::time::SystemTime::now()
+    let nanos = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
@@ -945,17 +841,16 @@ fn write_atomic_named(
             Ok(f) => return write_atomic_finish(path, text, &tmp, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                tracing::warn!(error = %e, path = %path.display(), "keydb temp create failed; keydb unchanged");
-                return Err(Error::KeydbWrite {
-                    path: path.display().to_string(),
-                });
+                return Err(write_failed(
+                    path,
+                    &e,
+                    "keydb temp create failed; keydb unchanged",
+                ));
             }
         }
     }
     tracing::warn!(path = %path.display(), "keydb temp names exhausted; keydb unchanged");
-    Err(Error::KeydbWrite {
-        path: path.display().to_string(),
-    })
+    Err(write_error(path))
 }
 
 // Exclusive creation also rejects stale files and symlinks; a collision never
@@ -971,39 +866,26 @@ fn open_temp(tmp: &Path) -> std::io::Result<std::fs::File> {
     options.open(tmp)
 }
 
-#[cfg(test)]
-fn write_atomic_with_temp(path: &Path, text: &str, tmp: &Path) -> Result<(), Error> {
-    let f = open_temp(tmp).map_err(|_| Error::KeydbWrite {
-        path: path.display().to_string(),
-    })?;
-    write_atomic_finish(path, text, tmp, f)
-}
-
 fn write_atomic_finish(
     path: &Path,
     text: &str,
     tmp: &Path,
     mut f: std::fs::File,
 ) -> Result<(), Error> {
-    let werr = || Error::KeydbWrite {
-        path: path.display().to_string(),
-    };
-    let write_result = (|| -> std::io::Result<()> {
-        f.write_all(text.as_bytes())?;
-        libfreemkv::io::durable_sync_file(&f, None, &mut |_, _| {})?;
-        Ok(())
-    })();
+    let written = f
+        .write_all(text.as_bytes())
+        .and_then(|()| libfreemkv::io::durable_sync_file(&f, None, |_, _| {}));
     drop(f);
-    if let Err(e) = write_result {
+    let replaced = match written {
+        Ok(()) => {
+            std::fs::rename(tmp, path).map_err(|e| (e, "keydb rename failed; keydb unchanged"))
+        }
+        Err(e) => Err((e, "keydb write/fsync failed; keydb unchanged")),
+    };
+    replaced.map_err(|(e, what)| {
         let _ = std::fs::remove_file(tmp);
-        tracing::warn!(error = %e, path = %path.display(), "keydb write/fsync failed; keydb unchanged");
-        return Err(werr());
-    }
-    if let Err(e) = std::fs::rename(tmp, path) {
-        let _ = std::fs::remove_file(tmp);
-        tracing::warn!(error = %e, path = %path.display(), "keydb rename failed; keydb unchanged");
-        return Err(werr());
-    }
+        write_failed(path, &e, what)
+    })?;
     // Durably commit the new dirent (ext2, some NFS can lose it after a crash); best-effort,
     // no-op on Windows. `temp_dir_of`, not `parent()`: a bare relative name has parent "".
     libfreemkv::io::fsync::dir(temp_dir_of(path));
@@ -1014,51 +896,43 @@ impl KeySource for KeydbSource {
     // Resolve this disc's base per-CPS-unit Unit Keys from the keydb. A MISSING keydb yields no
     // keys (Ok(empty)); an UNUSABLE one is a source failure (Err) — never conflated.
     fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, Error> {
-        match self.resolve_indexed(ctx) {
-            Ok(r) => Ok(r.keys),
-            Err(e) => match self.load_failure(&e) {
-                // Missing keydb: the documented benign miss.
-                None => Ok(Vec::new()),
-                // Corrupt / unreadable keydb: a SOURCE FAILURE, not a miss.
-                Some(err) => Err(err),
-            },
-        }
+        Ok(self.resolve_unit_keys(ctx)?.keys)
     }
 
     // De-conflated resolution (issue #46): besides the keys, report whether the
     // disc MATCHED, why nothing derived on a keyless match, and the matched
     // entry's shape to log — so a matched-no-key disc is not a mute "no entry".
     fn resolve_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<UnitKeyResolution, Error> {
-        match self.resolve_indexed(ctx) {
-            Ok(r) => Ok(UnitKeyResolution {
-                keys: r.keys,
-                matched: r.matched,
-                miss_path: r.miss_path,
-                matched_entry: r.shape,
-                store_entries: Some(r.entries_loaded),
-            }),
-            Err(e) => match self.load_failure(&e) {
-                // Missing keydb: the documented benign miss (nothing matched).
+        self.resolve_indexed(ctx)
+            .or_else(|e| match self.load_failure(&e) {
                 None => Ok(UnitKeyResolution::default()),
-                // Corrupt / unreadable keydb: a SOURCE FAILURE, not a miss.
                 Some(err) => Err(err),
-            },
-        }
+            })
     }
 
-    // The keydb's host certs, best first. `mkb` is ignored: cert selection takes no disc input.
-    fn host_certs(&self, _mkb: Option<u32>) -> Vec<HostCert> {
-        // The inherent method: same list, failures logged.
-        KeydbSource::host_certs(self)
+    fn host_certs(&self, mkb: Option<u32>) -> Vec<HostCert> {
+        // With no token there is no Stop to report.
+        self.host_certs_with_halt(mkb, None).unwrap_or_default()
     }
 
-    // The same list; a Stop ends the wait for a pipe keydb as `Halted`.
+    // Every host cert in the keydb, best first; a Stop ends the wait for the file as `Halted`.
+    // `mkb` is ignored: cert selection takes no disc input. A keydb that cannot be used is
+    // logged, never invisible, and yields no certificate; only a Stop is an error.
     fn host_certs_with_halt(
         &self,
         _mkb: Option<u32>,
         halt: Option<&Halt>,
     ) -> Result<Vec<HostCert>, Error> {
-        self.host_certs_or_halted(halt)
+        let certs = self.stoppable(halt, |source, halt| {
+            Ok(match source.stream_db(halt)? {
+                Some(db) => rank_host_certs(&db.host_certs),
+                None => rank_host_certs(&source.cached_index()?.0.keys.host_certs),
+            })
+        });
+        certs.or_else(|e| match self.load_failure(&e) {
+            Some(Error::Halted) => Err(Error::Halted),
+            _ => Ok(Vec::new()),
+        })
     }
 
     // Keyed by disc hash, not by samples: asked once per resolve, not per
