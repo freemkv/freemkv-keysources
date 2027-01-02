@@ -57,7 +57,8 @@ that the token is good and the disc has no key, and anything else that the token
 
 Try a key on the samples before you return it.
 
-Answer with the keys:
+Answer with the Unit Keys of the disc, all that the service has. Only Unit Keys are accepted, no
+Volume Unique Key or any other key they are made from:
 
 ```json
 { "keys": [{ "key": "00112233445566778899aabbccddeeff" }] }
@@ -67,12 +68,6 @@ For `segment`, each key has the index of its segments, 1 to 32, and the list mus
 
 ```json
 { "keys": [{ "index": 1, "key": "…" }, { "index": 2, "key": "…" }] }
-```
-
-For `unit`, a service can return the Volume Unique Key instead. The client works out the keys:
-
-```json
-{ "vuk": "00112233445566778899aabbccddeeff" }
 ```
 
 The answer is at most 1 MiB. If any key in it cannot be read, the client uses none of them and
