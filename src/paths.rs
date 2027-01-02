@@ -1,7 +1,6 @@
 //! Where the `keydb.cfg` lives: next to the executable, and nowhere else.
 //!
-//! Key-path policy belongs here (key sources), not in libfreemkv, which just reads a handed-in
-//! path. freemkv is portable, so there is no fallback to a folder of the operating system.
+//! freemkv is portable, so there is no fallback to a folder of the operating system.
 //! `--keydb PATH` bypasses this module.
 
 use std::path::PathBuf;

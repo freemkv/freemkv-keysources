@@ -144,7 +144,7 @@ pub(super) struct Lookup<'a> {
     pub(super) kind: KeyKind,
     pub(super) disc_hash: String,
     pub(super) ctx: &'a dyn ResolveCtx,
-    pub(super) samples: DecodeSampleSet,
+    pub(super) samples: Vec<Vec<u8>>,
     pub(super) halt: &'a Halt,
     /// The BD+ files could not be read: not tried again.
     pub(super) bdplus_unreadable: Cell<bool>,
@@ -233,7 +233,7 @@ impl Lookup<'_> {
                 self.bdplus_unreadable.set(true);
             }
             result = result.and(given.map(drop));
-            self.halt.check().map_err(|_| (Error::Halted, None))?;
+            halt::check(self.halt).map_err(|e| (e, None))?;
         }
         result
     }
@@ -242,10 +242,10 @@ impl Lookup<'_> {
     // `None`: it has it, but it cannot be read.
     fn part(&self, name: &str) -> Result<Option<Upload>, Error> {
         let bytes = match name {
-            "samples" => self.samples.units().concat(),
+            "samples" => self.samples.concat(),
             "key_file" => self.ctx.unit_key_ro().to_vec(),
-            // libfreemkv reads 64 MiB of an MKB at most, the protocol's limit.
-            "mkb" => self.ctx.mkb().unwrap_or_default().to_vec(),
+            // A scan reads 64 MiB of an MKB at most, the protocol's limit.
+            "mkb" => self.ctx.mkb().to_vec(),
             "volume_id" => self.ctx.vid().map(|v| v.0.to_vec()).unwrap_or_default(),
             "bdplus" if self.bdplus_unreadable.get() => return Ok(None),
             "bdplus" => match self.ctx.bdplus_files().map(tar) {
@@ -299,11 +299,11 @@ impl Lookup<'_> {
         request: impl FnOnce(&Endpoint, &Halt) -> Step<T> + Send + 'static,
     ) -> Step<mpsc::Receiver<Step<T>>> {
         let endpoint = self.source.service.clone();
-        let (halt, progress) = (self.halt.clone(), self.ctx.progress().cloned());
+        let (halt, progress) = (self.halt.clone(), self.ctx.progress());
         start_worker(&slot_host(&endpoint.base_url), self.halt, move || {
             // §2.1 bullet 3: "The K1 worker holds busy() while a key-service call is
             // in flight", also past a Stop the caller already gave up on.
-            let _busy = progress.as_ref().map(Liveness::busy);
+            let _busy = progress.as_ref().map(|p| p.busy());
             ACTIVE_QUERY_PROGRESS.set(progress.clone());
             request(&endpoint, &halt)
         })
@@ -347,7 +347,7 @@ pub(super) fn open(
     let body = serde_json::json!({ "disc_hash": disc_hash, "type": kind.name() }).to_string();
     let (path, body) = ("/v1/disc", Payload::Json(&body));
     step(
-        endpoint.request(path, path, body, || !halt.is_cancelled()),
+        endpoint.request(path, path, body, || !halt::is_set(halt)),
         |resp| read_opened(resp, !endpoint.secret.is_empty()),
     )
 }
@@ -402,7 +402,7 @@ pub(super) fn put(
     };
     let path = format!("/v1/disc/{id}/{name}");
     let payload = Payload::Upload(&mut body);
-    let sent = endpoint.request(label, &path, payload, || !halt.is_cancelled());
+    let sent = endpoint.request(label, &path, payload, || !halt::is_set(halt));
     if body.broken {
         log_unreadable(None);
         return Ok(Given::Unreadable);
@@ -413,7 +413,7 @@ pub(super) fn put(
 fn log_unreadable(err: Option<Error>) {
     tracing::warn!(
         target: "freemkv::keysource",
-        error_code = err.map(|e| e.code()),
+        error = err.map(tracing::field::display),
         "the disc's BD+ files cannot be read whole, so they are not sent to the key service; a \
          later scan can send them"
     );
@@ -442,7 +442,7 @@ pub(super) fn ask_keys(endpoint: &Endpoint, kind: KeyKind, id: &str, halt: &Halt
     let label = "/v1/disc/<id>/keys";
     let path = format!("/v1/disc/{id}/keys");
     step(
-        endpoint.request(label, &path, Payload::None, || !halt.is_cancelled()),
+        endpoint.request(label, &path, Payload::None, || !halt::is_set(halt)),
         |resp| read_keys(resp, kind),
     )
 }
@@ -491,7 +491,7 @@ fn unreadable(problem: &'static str) -> Error {
         target: "freemkv::keysource",
         phase = "keyserver_request",
         path = WIRE.get().path,
-        error_code = err.code(),
+        error = %err,
         problem,
         "the key service's answer cannot be read, so none of it is used"
     );
@@ -621,7 +621,7 @@ pub(super) fn tar(files: Vec<DiscFile>) -> Option<Upload> {
 // One upload nobody waits for, and whether the service took it. It leaves one debug line,
 // whatever becomes of it.
 pub(super) fn send_one_later(endpoint: &Endpoint, id: &str, name: &str, body: Upload) -> bool {
-    let halt = Halt::new();
+    let halt = Halt::default();
     let Ok(_slot) = acquire_query_slot(&slot_host(&endpoint.base_url), &halt) else {
         return false;
     };
@@ -635,7 +635,7 @@ pub(super) fn send_one_later(endpoint: &Endpoint, id: &str, name: &str, body: Up
         name,
         bytes,
         ?given,
-        error_code = sent.as_ref().err().map(|(e, _)| e.code()),
+        error = sent.as_ref().err().map(|(e, _)| tracing::field::display(e)),
         elapsed_ms = start.elapsed().as_millis() as u64,
         "sent the key service what it asked for afterwards, or tried to"
     );

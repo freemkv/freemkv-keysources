@@ -15,6 +15,9 @@
 - A key service may answer with Unit Keys only. A VUK in the local `keydb.cfg` still works.
 - The title of the disc is no longer sent to the key service.
 - HTTP 422 from a key service now means that the URL is wrong (E7041).
+- Saving a keydb to a folder that does not answer fails after 4.5 minutes, also on a network folder, where it was 60 seconds without progress.
+- The log of the key sources says in words why a request failed. The number (E7028 to E7041) is in the message that the program shows.
+- For programs that use this crate: the module `source` has the trait `KeySource` with an error of this crate's own, `Error`. libfreemkv's trait is still implemented, and goes before this version is released.
 
 ### Removed
 

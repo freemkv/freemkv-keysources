@@ -291,6 +291,7 @@ version = "1.8.15"
 dependencies = [
  "flate2",
  "libfreemkv",
+ "rustix",
  "serde_json",
  "sha1",
  "sha2",

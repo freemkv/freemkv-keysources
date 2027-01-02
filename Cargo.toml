@@ -28,6 +28,10 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # key material).
 tracing = "0.1"
 
+# A plain flush of the keydb to a folder that has no full one.
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [features]
 # `set_last_decode_reachability`, for consumers' tests only (enable in dev-dependencies).
 test-hooks = []

@@ -1,7 +1,6 @@
 use super::disc::{Keys, ask_keys, read_keys};
 use super::*;
-use crate::test_fixtures::log_of;
-use libfreemkv::error as codes;
+use crate::test_fixtures::{Beats, log_of};
 use std::io::Write as _;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::AtomicU64;
@@ -256,6 +255,44 @@ fn the_agent_is_reused_per_address_set_only() {
     assert!(!Arc::ptr_eq(&first, &agent(&["8.8.8.8", "8.8.4.4"])));
 }
 
+#[test]
+fn only_addresses_that_no_connection_can_reach_are_blocked() {
+    // The private ranges are built from their octets.
+    let v4 = |octets: [u8; 4]| IpAddr::from(octets).to_string();
+    for ip in [
+        "0.0.0.0",
+        "0.1.2.3",
+        "224.0.0.1",
+        "239.255.255.255",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "ff02::1",
+        "::ffff:224.0.0.1",
+        "::ffff:0.0.0.0",
+    ] {
+        assert!(is_blocked_ip(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in [
+        "127.0.0.1",
+        "169.254.10.10",
+        "100.64.0.1",
+        "8.8.8.8",
+        "223.255.255.255",
+        &v4([10, 0, 0, 1]),
+        &v4([172, 16, 5, 5]),
+        &v4([192, 168, 1, 1]),
+        &format!("::ffff:{}", v4([10, 0, 0, 1])),
+        "::ffff:127.0.0.1",
+        "::1",
+        "fd12:3456::1",
+        "fe80::1",
+        "2606:2800:220:1::1",
+    ] {
+        assert!(!is_blocked_ip(ip.parse().unwrap()), "{ip}");
+    }
+}
+
 // ── What an answer means ───────────────────────────────────────────────
 
 fn reply(status: u16, body: &str) -> ureq::http::Response<ureq::Body> {
@@ -265,11 +302,11 @@ fn reply(status: u16, body: &str) -> ureq::http::Response<ureq::Body> {
         .expect("stub response")
 }
 
-fn answer(kind: KeyKind, status: u16, body: &str) -> Result<Vec<UnitKey>, u16> {
+fn answer(kind: KeyKind, status: u16, body: &str) -> Result<Vec<UnitKey>, Error> {
     match read_keys(reply(status, body), kind) {
         Ok(Keys::Given(keys)) => Ok(keys),
         Ok(Keys::Missing(names)) => panic!("a 409 was not expected: {names:?}"),
-        Err(e) => Err(e.code()),
+        Err(e) => Err(e),
     }
 }
 
@@ -279,17 +316,14 @@ fn a_404_is_a_miss_and_every_other_refusal_a_failure_with_its_own_action() {
     for kind in [KeyKind::Unit, KeyKind::Segment] {
         assert_eq!(answer(kind, 404, ""), Ok(Vec::new()));
         for (want, statuses) in [
-            (codes::E_KEY_SERVICE_UNAUTHORIZED, &[401, 403][..]),
-            (codes::E_KEY_SERVICE_RATE_LIMITED, &[429]),
-            (
-                codes::E_KEY_SERVICE_SERVER_ERROR,
-                &[408, 425, 500, 502, 599],
-            ),
+            (Error::KeyServiceUnauthorized, &[401, 403][..]),
+            (Error::KeyServiceRateLimited, &[429]),
+            (Error::KeyServiceServerError, &[408, 425, 500, 502, 599]),
             // No key service answers like this, so the URL is wrong. A redirect is not followed.
-            (codes::E_KEY_SERVICE_BAD_REPLY, &[204, 302, 400, 405, 422]),
+            (Error::KeyServiceBadReply, &[204, 302, 400, 405, 422]),
         ] {
             for &status in statuses {
-                assert_eq!(answer(kind, status, NO_KEYS), Err(want), "{status}");
+                assert_eq!(answer(kind, status, NO_KEYS).unwrap_err(), want, "{status}");
             }
         }
     }
@@ -336,7 +370,7 @@ fn an_answer_with_anything_unreadable_is_a_fault_and_gives_no_key() {
         &with_key("0011"),
     ] {
         let got = answer(KeyKind::Unit, 200, body);
-        assert_eq!(got, Err(codes::E_KEY_SERVICE_BAD_REPLY), "{body}");
+        assert_eq!(got, Err(Error::KeyServiceBadReply), "{body}");
     }
 }
 
@@ -372,7 +406,7 @@ fn segment_keys_are_placed_by_their_index_and_must_be_complete() {
         &[""],
     ] {
         let got = answer(indexes);
-        assert_eq!(got, Err(codes::E_KEY_SERVICE_BAD_REPLY), "{indexes:?}");
+        assert_eq!(got, Err(Error::KeyServiceBadReply), "{indexes:?}");
     }
 }
 
@@ -384,12 +418,12 @@ fn an_answer_over_the_size_cap_is_refused_and_one_at_the_cap_is_read() {
     let at_cap = answer(KeyKind::Unit, 200, &padded(MAX_RESPONSE_BYTES));
     assert_eq!(at_cap.map(|k| k.len()), Ok(1));
     let over = answer(KeyKind::Unit, 200, &padded(MAX_RESPONSE_BYTES + 1));
-    assert_eq!(over, Err(codes::E_KEY_SERVICE_BAD_REPLY));
+    assert_eq!(over, Err(Error::KeyServiceBadReply));
 }
 
 // ── The disc and the service of these tests ────────────────────────────
 
-/// The disc hash as libfreemkv gives it.
+/// The disc hash as a scan gives it.
 const DISC_HASH: &str = "0xABABABABABABABABABABABABABABABABABABABAB";
 
 /// A disc whose MKB size and number of samples a test sets.
@@ -400,7 +434,7 @@ struct GuardCtx {
     samples: usize,
     bdplus: fn() -> Result<Vec<DiscFile>, Error>,
     halt: Option<Halt>,
-    progress: Option<Liveness>,
+    progress: Option<Arc<Beats>>,
 }
 impl Default for GuardCtx {
     fn default() -> Self {
@@ -419,17 +453,17 @@ impl ResolveCtx for GuardCtx {
     fn disc_hash(&self) -> &str {
         self.hash
     }
-    fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
+    fn vid(&self) -> Option<crate::aacs::types::Vid> {
         None
     }
-    fn mkb(&self) -> Result<&[u8], Error> {
-        Ok(&self.mkb)
+    fn mkb(&self) -> &[u8] {
+        &self.mkb
     }
-    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-        Ok(&[])
+    fn enc_title_keys(&self) -> &[[u8; 16]] {
+        &[]
     }
-    fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
-        Ok(vec![vec![0u8; 16]; self.samples])
+    fn samples(&self, _n: usize) -> Vec<Vec<u8>> {
+        vec![vec![0u8; 16]; self.samples]
     }
     fn unit_key_ro(&self) -> &[u8] {
         self.key_file
@@ -440,8 +474,8 @@ impl ResolveCtx for GuardCtx {
     fn halt(&self) -> Option<&Halt> {
         self.halt.as_ref()
     }
-    fn progress(&self) -> Option<&Liveness> {
-        self.progress.as_ref()
+    fn progress(&self) -> Option<Arc<dyn Progress>> {
+        Some(self.progress.clone()?)
     }
 }
 
@@ -459,18 +493,18 @@ impl ResolveCtx for Unread {
     fn disc_hash(&self) -> &str {
         DISC_HASH
     }
-    fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
+    fn vid(&self) -> Option<crate::aacs::types::Vid> {
         panic!("the Volume ID was read")
     }
-    fn mkb(&self) -> Result<&[u8], Error> {
+    fn mkb(&self) -> &[u8] {
         panic!("the MKB was read")
     }
-    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
+    fn enc_title_keys(&self) -> &[[u8; 16]] {
         panic!("the title keys were read")
     }
-    fn samples(&self, n: usize) -> Result<Vec<Vec<u8>>, Error> {
+    fn samples(&self, n: usize) -> Vec<Vec<u8>> {
         assert!(self.0.is_none(), "the samples were read");
-        Ok(vec![vec![0xc0; 6144]; n + 6])
+        vec![vec![0xc0; 6144]; n + 6]
     }
     fn unit_key_ro(&self) -> &[u8] {
         panic!("the key file was read")
@@ -527,10 +561,10 @@ fn keys_of(
     }
 }
 
-/// How many Unit Keys `src` has for `disc`, or its error code.
-fn ask(src: &OnlineSource, disc: &dyn ResolveCtx) -> Result<usize, u16> {
+/// How many Unit Keys `src` has for `disc`.
+fn ask(src: &OnlineSource, disc: &dyn ResolveCtx) -> Result<usize, Error> {
     let keys = src.get_unit_keys(disc);
-    keys.map(|k| k.len()).map_err(|e| e.code())
+    keys.map(|k| k.len())
 }
 
 fn workers_of(host: &str) -> usize {
@@ -558,12 +592,12 @@ fn passed(after: Duration) -> impl Fn() -> bool {
 /// Asks for the keys of `disc`, whose own Stop comes once `when` holds. Per spec,
 /// stop-design-v5 §2.7: "On Stop, the call returns `Halted` and records nothing", at once.
 fn ask_and_stop(src: &OnlineSource, mut disc: GuardCtx, when: impl Fn() -> bool + Send) {
-    let halt = Halt::new();
+    let halt = Halt::default();
     disc.halt = Some(halt.clone());
     let (out, took) = std::thread::scope(|scope| {
         let canceller = scope.spawn(move || {
             let held = eventually(Duration::from_secs(5), when);
-            halt.cancel();
+            halt.store(true, Ordering::Release);
             (held, Instant::now())
         });
         let out = ask(src, &disc);
@@ -572,7 +606,7 @@ fn ask_and_stop(src: &OnlineSource, mut disc: GuardCtx, when: impl Fn() -> bool 
         assert!(held, "the query never got as far as the Stop");
         (out, returned.saturating_duration_since(cancelled))
     });
-    assert_eq!(out, Err(codes::E_HALTED));
+    assert_eq!(out, Err(Error::Halted));
     assert!(took <= Duration::from_secs(1), "Halted took {took:?}");
     assert_eq!(take_last_decode_reachability(), None);
 }
@@ -796,31 +830,31 @@ fn what_an_online_source_says_of_itself() {
 // a key. What the config is at fault for is no outage either: `resolve` must not retry it.
 #[test]
 fn a_service_that_cannot_be_asked_is_a_failure_with_its_own_code() {
-    let url = codes::E_KEY_SERVICE_URL_INVALID;
-    let token = codes::E_KEY_SERVICE_TOKEN_INVALID;
+    let url = || Error::KeyServiceUrlInvalid;
+    let token = || Error::KeyServiceTokenInvalid;
     for (base_url, secret, want) in [
-        ("http://keyserver.test/keys", "s3cr3t", url),
+        ("http://keyserver.test/keys", "s3cr3t", url()),
         // The mock key service has no certificate, so a build for tests may reach it over http.
         #[cfg(not(feature = "http-on-loopback"))]
-        ("http://127.0.0.1:8787", "", url),
-        ("https://example.com:notaport/keys", "s3cr3t", url),
-        ("https://0.0.0.0/keys", "s3cr3t", url),
-        ("https://keyserver.test/a b", "s3cr3t", url),
-        ("https://keyserver.test/k", "to ken", token),
-        ("https://keyserver.test/k", "tok\u{2026}", token),
+        ("http://127.0.0.1:8787", "", url()),
+        ("https://example.com:notaport/keys", "s3cr3t", url()),
+        ("https://0.0.0.0/keys", "s3cr3t", url()),
+        ("https://keyserver.test/a b", "s3cr3t", url()),
+        ("https://keyserver.test/k", "to ken", token()),
+        ("https://keyserver.test/k", "tok\u{2026}", token()),
         (
             "https://this-host-does-not-exist.test/keys",
             "s3cr3t",
-            codes::E_KEY_SERVICE_HOST_NOT_FOUND,
+            Error::KeyServiceHostNotFound,
         ),
     ] {
         let src = OnlineSource::new(base_url, secret);
-        let outage = want == codes::E_KEY_SERVICE_HOST_NOT_FOUND;
+        let outage = want == Error::KeyServiceHostNotFound;
         let verdict = outage.then_some(DecodeReachability::Transport);
-        assert_eq!(ask(&src, &ctx_with_mkb(0)), Err(want), "{base_url}");
+        assert_eq!(ask(&src, &ctx_with_mkb(0)).unwrap_err(), want, "{base_url}");
         assert_eq!(src.last_failure_was_transport(), outage, "{base_url}");
         assert_eq!(take_last_decode_reachability(), verdict, "{base_url}");
-        assert_eq!(src.test_connection().unwrap_err().code(), want);
+        assert_eq!(src.check_service().unwrap_err(), want);
         assert_eq!(take_last_decode_reachability(), verdict, "{base_url}");
     }
 }
@@ -877,7 +911,7 @@ fn a_lookup_records_whether_the_service_answered() {
     let mut long_head = b"HTTP/1.1 200 X\r\nX-Long: ".to_vec();
     long_head.resize(200_000, b'x');
     let (refuses_token, seen) = key_service(|_| (404, String::new()));
-    let timeout = Err(codes::E_KEY_SERVICE_TIMEOUT);
+    let timeout = || Err(Error::KeyServiceTimeout);
 
     let target = Arc::new(Mutex::new(None));
     let now = target.clone();
@@ -891,7 +925,7 @@ fn a_lookup_records_whether_the_service_answered() {
             "the host is not found",
             Unit,
             None,
-            Err(codes::E_KEY_SERVICE_HOST_NOT_FOUND),
+            Err(Error::KeyServiceHostNotFound),
             Some(Transport),
         ),
         // The same status twice, and two different things to do for the user.
@@ -899,14 +933,14 @@ fn a_lookup_records_whether_the_service_answered() {
             "a 404 to the first request",
             Unit,
             Some(refuses_token),
-            Err(codes::E_KEY_SERVICE_UNAUTHORIZED),
+            Err(Error::KeyServiceUnauthorized),
             Some(Status(404)),
         ),
         (
             "the connection is refused",
             Unit,
             Some(REFUSED),
-            Err(codes::E_KEY_SERVICE_UNAVAILABLE),
+            Err(Error::KeyServiceUnavailable),
             Some(Transport),
         ),
         (
@@ -921,7 +955,7 @@ fn a_lookup_records_whether_the_service_answered() {
             "the answer stalls",
             Unit,
             Some(stub_server(Stub::StallBody)),
-            timeout,
+            timeout(),
             Some(Transport),
         ),
         // RFC 9110 §15.6 (SS-20): "the server is aware that it has erred".
@@ -929,14 +963,14 @@ fn a_lookup_records_whether_the_service_answered() {
             "a fault of the service",
             Unit,
             Some(stub_server(Stub::Answer(503))),
-            Err(codes::E_KEY_SERVICE_SERVER_ERROR),
+            Err(Error::KeyServiceServerError),
             Some(Status(503)),
         ),
         (
             "no answer",
             Segment,
             Some(stub_server(Stub::NeverAnswer)),
-            timeout,
+            timeout(),
             Some(Transport),
         ),
         // An answer the client cannot read is still an answer.
@@ -944,7 +978,7 @@ fn a_lookup_records_whether_the_service_answered() {
             "a head that is too long",
             Unit,
             Some(raw_reply_stub(long_head)),
-            Err(codes::E_KEY_SERVICE_BAD_REPLY),
+            Err(Error::KeyServiceBadReply),
             None,
         ),
         (
@@ -959,7 +993,7 @@ fn a_lookup_records_whether_the_service_answered() {
         let t0 = Instant::now();
         let got = keys_of(&src, kind, &ctx_with_mkb(0));
         let took = t0.elapsed();
-        assert_eq!(got.map(|k| k.len()).map_err(|e| e.code()), want, "{case}");
+        assert_eq!(got.map(|k| k.len()), want, "{case}");
         assert!(took <= T_IDLE + Duration::from_secs(1), "{case}: {took:?}");
         let transport = verdict == Some(Transport);
         assert_eq!(src.last_failure_was_transport(), transport, "{case}");
@@ -1025,7 +1059,7 @@ fn slot_cap_waits_halt_aware() {
         }
         for query in queries {
             let got = query.join().expect("query");
-            assert_eq!(got, Err(codes::E_KEY_SERVICE_HOST_NOT_FOUND));
+            assert_eq!(got, Err(Error::KeyServiceHostNotFound));
         }
     });
     assert_eq!(entered(), 5, "the cancelled 6th never started");
@@ -1056,7 +1090,7 @@ fn a_slow_answer_that_moves_is_not_timed_out_and_is_progress() {
     let gap = T_IDLE / 2;
     assert!(gap * n as u32 > 3 * T_IDLE, "total must exceed 3 × idle");
     let src = source_at("kt4.test", stub_server(Stub::TrickleBody { n, gap }));
-    let progress = Liveness::new();
+    let progress = Arc::new(Beats::default());
     let disc = GuardCtx {
         progress: Some(progress.clone()),
         ..Default::default()
@@ -1116,7 +1150,7 @@ fn await_first_byte_budget_expires_without_first_byte() {
     let t0 = Instant::now();
     let got = ask(&src, &ctx_with_mkb(mkb));
     let took = t0.elapsed();
-    assert_eq!(got, Err(codes::E_KEY_SERVICE_TIMEOUT));
+    assert_eq!(got, Err(Error::KeyServiceTimeout));
     assert!(took >= floor, "{took:?} is before {floor:?}");
     assert!(took <= floor + Duration::from_secs(1), "late: {took:?}");
     let verdict = take_last_decode_reachability();
@@ -1147,38 +1181,33 @@ fn stop_mid_flight_returns_within_a_slice() {
 #[test]
 fn a_pending_stop_returns_before_anything_is_read() {
     let src = source_via("kt1c.test", T_IDLE, || panic!("asked"));
-    let halt = Halt::new();
-    halt.cancel();
-    assert_eq!(ask(&src, &Unread(Some(halt))), Err(codes::E_HALTED));
+    let halt = Halt::default();
+    halt.store(true, Ordering::Release);
+    assert_eq!(ask(&src, &Unread(Some(halt))), Err(Error::Halted));
     assert_eq!(take_last_decode_reachability(), None);
 }
 
 // §2.1 bullet 3: "The K1 worker holds `busy()` while a key-service call is in
-// flight." An `idle_only` `StallTimer` on the same `Liveness` must never see
-// `Expired` while the call runs, even though a `NeverAnswer` stub sends nothing.
+// flight", also while nothing moves, and no longer.
 #[test]
 fn busy_is_held_during_the_call() {
     let src = source_at("stk1b3.test", stub_server(Stub::NeverAnswer));
-    let progress = Liveness::new();
+    let progress = Arc::new(Beats::default());
     let disc = GuardCtx {
         progress: Some(progress.clone()),
         ..Default::default()
     };
-    let mut timer = libfreemkv::halt::StallTimer::idle_only(T_IDLE / 4, &progress);
+    assert!(!progress.is_busy());
     std::thread::scope(|scope| {
         scope.spawn(|| ask(&src, &disc));
-        // The upload's own bumps are consumed by the first poll; after it only `busy()` can
-        // hold the timer off.
         assert!(eventually(T_IDLE, || progress.get() > 0));
         std::thread::sleep(T_IDLE / 10);
-        let _ = timer.poll(&progress);
+        let uploaded = progress.get();
         std::thread::sleep(T_IDLE / 2);
-        let stall = timer.poll(&progress);
-        assert!(
-            !matches!(stall, libfreemkv::halt::Stall::Expired),
-            "{stall:?}"
-        );
+        assert_eq!(progress.get(), uploaded, "nothing moves");
+        assert!(progress.is_busy());
     });
+    assert!(!progress.is_busy());
 }
 
 // ── Mutation-hardening ─────────────────────────────────────────────────
@@ -1211,7 +1240,7 @@ impl Transport for FakeInner {
 
 #[test]
 fn the_idle_transport_passes_on_and_bumps_progress_only_for_bytes_that_moved() {
-    let progress = Liveness::new();
+    let progress = Arc::new(Beats::default());
     ACTIVE_QUERY_PROGRESS.set(Some(progress.clone()));
     for works in [false, true] {
         let mut idle = IdleTransport {
@@ -1272,30 +1301,28 @@ fn a_failed_request_is_told_apart_by_what_failed() {
     };
     let io = |kind| ureq::Error::Io(Io::from(kind));
     let gzip = |kind| Decompress("gzip", Io::from(kind));
-    let (down, tls) = (codes::E_KEY_SERVICE_UNAVAILABLE, codes::E_KEY_SERVICE_TLS);
-    let (bad, late) = (codes::E_KEY_SERVICE_BAD_REPLY, codes::E_KEY_SERVICE_TIMEOUT);
+    use Error::{
+        KeyServiceBadReply as Bad, KeyServiceTimeout as Late, KeyServiceTls as NoTls,
+        KeyServiceUnavailable as Down,
+    };
     for (e, wire, want) in [
-        (io(K::ConnectionRefused), nothing, down),
-        (io(K::ConnectionReset), connected, down),
-        (io(K::InvalidData), nothing, tls),
-        (Tls("x"), nothing, tls),
+        (io(K::ConnectionRefused), nothing, Down),
+        (io(K::ConnectionReset), connected, Down),
+        (io(K::InvalidData), nothing, NoTls),
+        (Tls("x"), nothing, NoTls),
         // A TLS fault after the request went out: something was sent, so never E7038.
-        (io(K::InvalidData), answered, bad),
-        (io(K::InvalidData), sent, down),
+        (io(K::InvalidData), answered, Bad),
+        (io(K::InvalidData), sent, Down),
         // A compressed reply: damaged, or cut off or stalled on the way.
-        (gzip(K::InvalidInput), answered, bad),
-        (gzip(K::ConnectionReset), answered, down),
-        (gzip(K::TimedOut), answered, late),
-        (HostNotFound, nothing, codes::E_KEY_SERVICE_HOST_NOT_FOUND),
-        (io(K::TimedOut), connected, late),
-        (io(K::TimedOut), nothing, down),
-        (
-            BadUri("x".into()),
-            nothing,
-            codes::E_KEY_SERVICE_URL_INVALID,
-        ),
+        (gzip(K::InvalidInput), answered, Bad),
+        (gzip(K::ConnectionReset), answered, Down),
+        (gzip(K::TimedOut), answered, Late),
+        (HostNotFound, nothing, Error::KeyServiceHostNotFound),
+        (io(K::TimedOut), connected, Late),
+        (io(K::TimedOut), nothing, Down),
+        (BadUri("x".into()), nothing, Error::KeyServiceUrlInvalid),
     ] {
-        assert_eq!(classify_send_error(&e, wire).code(), want, "{e:?}");
+        assert_eq!(classify_send_error(&e, wire), want, "{e:?}");
     }
 }
 
@@ -1345,20 +1372,17 @@ fn the_connection_test_reports_what_the_service_said() {
         (204, Ok(KeyserverAnswer::TokenAccepted)),
         (404, Ok(KeyserverAnswer::TokenNotConfirmed(404))),
         // A web site of some other kind.
-        (200, Err(codes::E_KEY_SERVICE_BAD_REPLY)),
-        (302, Err(codes::E_KEY_SERVICE_BAD_REPLY)),
-        (401, Err(codes::E_KEY_SERVICE_UNAUTHORIZED)),
-        (429, Err(codes::E_KEY_SERVICE_RATE_LIMITED)),
-        (503, Err(codes::E_KEY_SERVICE_SERVER_ERROR)),
+        (200, Err(Error::KeyServiceBadReply)),
+        (302, Err(Error::KeyServiceBadReply)),
+        (401, Err(Error::KeyServiceUnauthorized)),
+        (429, Err(Error::KeyServiceRateLimited)),
+        (503, Err(Error::KeyServiceServerError)),
     ] {
-        let got = interpret_status(Ok(reply(status, ""))).map_err(|e| e.code());
+        let got = interpret_status(Ok(reply(status, "")));
         assert_eq!(got, want, "HTTP {status}");
     }
-    let refused = source_at("check2.test", REFUSED).test_connection();
-    assert_eq!(
-        refused.map_err(|e| e.code()),
-        Err(codes::E_KEY_SERVICE_UNAVAILABLE)
-    );
+    let refused = source_at("check2.test", REFUSED).check_service();
+    assert_eq!(refused, Err(Error::KeyServiceUnavailable));
     let verdict = take_last_decode_reachability();
     assert_eq!(verdict, Some(DecodeReachability::Transport));
 }
@@ -1403,28 +1427,28 @@ fn a_damaged_compressed_answer_is_told_apart_from_a_cut_one() {
     // The checksum is in the last eight bytes.
     let mut damaged = whole.clone();
     damaged[n - 8] ^= 0xff;
-    let bad = Err((codes::E_KEY_SERVICE_BAD_REPLY, false));
-    let cut = Err((codes::E_KEY_SERVICE_UNAVAILABLE, true));
+    let bad = || Err((Error::KeyServiceBadReply, false));
+    let cut = Err((Error::KeyServiceUnavailable, true));
     for (host, body, promised, want) in [
         ("gz-whole.test", &whole[..], n, Ok(1)),
-        ("gz-damaged.test", &damaged, n, bad),
+        ("gz-damaged.test", &damaged, n, bad()),
         // The reply is complete; what it holds is not.
-        ("gz-short.test", &whole[..n - 10], n - 10, bad),
-        ("gz-not.test", b"<html>gateway</html>", 20, bad),
+        ("gz-short.test", &whole[..n - 10], n - 10, bad()),
+        ("gz-not.test", b"<html>gateway</html>", 20, bad()),
         ("gz-cut.test", &whole[..n / 2], n, cut),
     ] {
         let head = reply_head(200, promised);
         let head = head.replace("Connection", "Content-Encoding: gzip\r\nConnection");
         let addr = raw_reply_stub([head.as_bytes(), body].concat());
         let src = source_at(host, addr);
-        let got = ask_keys(&src.service, KeyKind::Unit, ID, &Halt::new());
+        let got = ask_keys(&src.service, KeyKind::Unit, ID, &Halt::default());
         let keys = got.map(|answer| match answer {
             Keys::Given(keys) => keys.len(),
             Keys::Missing(_) => 0,
         });
         let transport =
             |reach: Option<DecodeReachability>| reach == Some(DecodeReachability::Transport);
-        let keys = keys.map_err(|(e, reach)| (e.code(), transport(reach)));
+        let keys = keys.map_err(|(e, reach)| (e, transport(reach)));
         assert_eq!(keys, want, "{host}");
     }
 }
@@ -1442,7 +1466,7 @@ fn a_failed_tls_handshake_is_no_answer() {
     let mut src = source_at("not-tls.test", addr);
     src.service.test_net.as_mut().unwrap().base_url = "https://not-tls.test".into();
     let got = ask(&src, &ctx_with_mkb(0));
-    assert_eq!(got, Err(codes::E_KEY_SERVICE_TLS));
+    assert_eq!(got, Err(Error::KeyServiceTls));
 }
 
 // ── GET /v1/host-cert ──────────────────────────────────────────────────────
@@ -1509,9 +1533,7 @@ fn patient_cert_source(host: &str, addr: SocketAddr) -> OnlineSource {
 
 // What one scan gets from `src`.
 fn scan_cert(src: &OnlineSource) -> Option<HostCert> {
-    let mut certs = src
-        .host_certs_with_halt(None, Some(&Halt::new()))
-        .expect("never fatal");
+    let mut certs = src.host_certs(Some(&Halt::default())).expect("never fatal");
     assert!(certs.len() <= 1);
     certs.pop()
 }
@@ -1540,9 +1562,7 @@ fn host_certs_sends_nothing_without_a_usable_url_and_token() {
         ("https://hc-noconfig.test", "s3c r3t"),
     ] {
         let src = OnlineSource::new(url, token);
-        for mkb in [None, Some(68)] {
-            assert!(KeySource::host_certs(&src, mkb).is_empty(), "{url}");
-        }
+        assert!(src.host_certs(None).unwrap().is_empty(), "{url}");
         // Each request belongs to a session.
         assert!(!lock(&HOST_CERTS).contains_key(&cert_key(&src)), "{url}");
     }
@@ -1561,7 +1581,7 @@ fn a_host_cert_is_fetched_once_and_served_to_every_scan() {
     }
     // Another source for the same service and token, as a second drive has.
     let other = cert_source("hc-ok.test", addr);
-    assert_eq!(KeySource::host_certs(&other, Some(68)).len(), 1);
+    assert_eq!(other.host_certs(None).unwrap().len(), 1);
 
     let seen = lock(&seen);
     assert_eq!(seen.len(), 1, "one request for all of them");
@@ -1650,7 +1670,7 @@ fn a_reply_of_any_other_shape_is_no_certificate() {
     let settled = |body: &str| match interpret_host_cert(Ok(reply(200, body))) {
         Ok(cert) => Some(cert.expect("a 200 has one")),
         Err(e) => {
-            assert_eq!(e.code(), codes::E_KEY_SERVICE_BAD_REPLY);
+            assert_eq!(e, Error::KeyServiceBadReply);
             None
         }
     };
@@ -1712,9 +1732,9 @@ fn two_scans_at_once_make_one_request() {
 fn a_pending_stop_asks_for_no_host_cert() {
     let (addr, seen) = cert_service(vec![good_reply()]);
     let src = cert_source("hc-stopped.test", addr);
-    let halt = Halt::new();
-    halt.cancel();
-    let stopped = src.host_certs_with_halt(None, Some(&halt));
+    let halt = Halt::default();
+    halt.store(true, Ordering::Release);
+    let stopped = src.host_certs(Some(&halt));
     assert!(matches!(stopped, Err(Error::Halted)));
     assert_eq!(count(&seen), 0);
     assert!(scan_cert(&src).is_some(), "a Stop is not an answer");
@@ -1726,11 +1746,11 @@ fn a_pending_stop_asks_for_no_host_cert() {
 fn a_stop_while_waiting_keeps_the_late_answer() {
     let (addr, seen) = cert_service_after(Duration::from_secs(1), vec![good_reply()]);
     let src = patient_cert_source("hc-late.test", addr);
-    let halt = Halt::new();
+    let halt = Halt::default();
     std::thread::scope(|scope| {
-        let scan = scope.spawn(|| src.host_certs_with_halt(None, Some(&halt)));
+        let scan = scope.spawn(|| src.host_certs(Some(&halt)));
         assert!(eventually(Duration::from_secs(10), || count(&seen) == 1));
-        halt.cancel();
+        halt.store(true, Ordering::Release);
         assert!(matches!(scan.join().expect("scan"), Err(Error::Halted)));
     });
     assert!(scan_cert(&src).is_some());
@@ -1741,7 +1761,7 @@ fn a_stop_while_waiting_keeps_the_late_answer() {
 fn a_caller_at_its_time_limit_goes_on_and_the_answer_is_kept() {
     let (addr, seen) = cert_service_after(Duration::from_secs(2), vec![good_reply()]);
     let src = patient_cert_source("hc-limit.test", addr);
-    let early = src.host_cert_within(&Halt::new(), Duration::from_millis(500));
+    let early = src.host_cert_within(&Halt::default(), Duration::from_millis(500));
     assert!(matches!(early, Ok(None)), "no certificate, and no error");
     assert!(scan_cert(&src).is_some());
     assert_eq!(count(&seen), 1, "no second request");
@@ -1770,10 +1790,10 @@ fn a_stop_during_the_lookup_sends_no_host_cert_request() {
     let host = "hc-lookup.test";
     let (addr, seen) = cert_service(vec![good_reply()]);
     let (src, release) = held_lookup(addr, host);
-    let halt = Halt::new();
+    let halt = Halt::default();
     let scan = spawn_scan(&src, &halt);
     assert!(has_waiters(&src, 1));
-    halt.cancel();
+    halt.store(true, Ordering::Release);
     assert!(matches!(scan.join().expect("scan"), Err(Error::Halted)));
     release.send(()).unwrap();
     assert!(eventually(Duration::from_secs(10), || workers_of(host) == 0));
@@ -1791,12 +1811,12 @@ fn a_stop_during_the_lookup_sends_no_host_cert_request() {
 fn a_stop_of_one_scan_does_not_stop_the_other() {
     let (addr, seen) = cert_service(vec![good_reply()]);
     let (src, release) = held_lookup(addr, "hc-two-stops.test");
-    let halt = Halt::new();
+    let halt = Halt::default();
     let first = spawn_scan(&src, &halt);
     assert!(has_waiters(&src, 1));
-    let second = spawn_scan(&src, &Halt::new());
+    let second = spawn_scan(&src, &Halt::default());
     assert!(has_waiters(&src, 2));
-    halt.cancel();
+    halt.store(true, Ordering::Release);
     assert!(matches!(first.join().expect("first"), Err(Error::Halted)));
     release.send(()).unwrap();
     assert!(matches!(second.join().expect("second"), Ok(Some(_))));
@@ -1811,7 +1831,7 @@ fn a_request_that_was_never_made_passes_to_a_waiter() {
     let CertTurn::Wait(_, Some(request)) = cert_turn(&cert_key(&src), src.utc_day) else {
         panic!("the first caller makes the request");
     };
-    let waiter = spawn_scan(&src, &Halt::new());
+    let waiter = spawn_scan(&src, &Halt::default());
     assert!(has_waiters(&src, 1));
     drop(request);
     assert!(matches!(waiter.join().expect("waiter"), Ok(Some(_))));
@@ -1862,7 +1882,7 @@ fn with_every_worker_slot_taken_the_scan_goes_on_without_a_request() {
     let take = || Slot::take(&QUERY_INFLIGHT, host);
     let slots = [(); MAX_THREADS_PER_HOST].map(|()| take().expect("a free slot"));
     assert!(take().is_none());
-    let out = src.host_cert_within(&Halt::new(), Duration::from_millis(100));
+    let out = src.host_cert_within(&Halt::default(), Duration::from_millis(100));
     assert!(matches!(out, Ok(None)));
     assert_eq!(count(&seen), 0);
     drop(slots);
