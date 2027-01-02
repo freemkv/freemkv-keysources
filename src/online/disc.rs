@@ -2,13 +2,16 @@
 //! here it is, may I have the keys, and afterwards what it would like to have.
 
 use super::*;
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::io::{self, Cursor};
 
 /// The most names one list of an answer may hold.
 pub(super) const MAX_NAMES: usize = 32;
 /// The longest name.
 pub(super) const MAX_NAME_CHARS: usize = 64;
 /// The largest `bdplus` body.
-pub(super) const MAX_BDPLUS_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_BDPLUS_BYTES: u64 = 256 * 1024 * 1024;
 /// How long an id is used again; a service keeps it for an hour at least.
 const ID_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
@@ -48,13 +51,88 @@ pub(super) enum Keys {
     Missing(Vec<String>),
 }
 
-/// What an [`OnlineSource`] remembers of the discs it asked about.
-#[derive(Default)]
-pub(super) struct Known {
-    /// The id of a disc, so that other samples are asked about without sending the rest again.
-    ids: BTreeMap<(KeyKind, String), (String, Instant)>,
-    /// What `later` named and was taken up, as disc hash and name: sent once, not once per id.
-    later: BTreeSet<(String, String)>,
+/// The id of each disc an [`OnlineSource`] asked about, so that other samples are asked about
+/// without sending the rest again.
+pub(super) type Known = BTreeMap<(KeyKind, String), (String, Instant)>;
+
+/// A piece of a body, with the number of bytes still to come from it.
+type Part = (u64, Box<dyn Read + Send>);
+
+/// What a PUT carries, read while it is sent.
+pub(super) struct Upload {
+    pub(super) bytes: u64,
+    parts: VecDeque<Part>,
+    /// A part ended too early or could not be read, so the service did not get a whole body.
+    broken: bool,
+}
+
+impl Upload {
+    fn new(parts: VecDeque<Part>) -> Self {
+        Self {
+            bytes: parts.iter().map(|(bytes, _)| bytes).sum(),
+            parts,
+            broken: false,
+        }
+    }
+}
+
+impl From<Vec<u8>> for Upload {
+    fn from(body: Vec<u8>) -> Self {
+        let part: Part = (body.len() as u64, Box::new(Cursor::new(body)));
+        Self::new(VecDeque::from([part]))
+    }
+}
+
+impl Read for Upload {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.parts.front().is_some_and(|(left, _)| *left == 0) {
+            self.parts.pop_front();
+        }
+        let Some((left, part)) = self.parts.front_mut() else {
+            return Ok(0);
+        };
+        let room = buf.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
+        // The size is already promised, and the HTTP client would wait for the rest for ever.
+        let read = match part.read(&mut buf[..room]) {
+            Ok(0) if room > 0 => Err(io::ErrorKind::UnexpectedEof.into()),
+            read => read,
+        };
+        match read {
+            Ok(n) => *left -= n as u64,
+            Err(_) => self.broken = true,
+        }
+        read
+    }
+}
+
+/// What became of an upload that got an answer, or needs none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Given {
+    Taken,
+    /// A 404.
+    NotTaken,
+    /// The disc's bytes could not be read, so it was broken off.
+    Unreadable,
+}
+
+/// What was sent for which service and disc, and when: as base URL, disc hash and name. It is
+/// the program's, not an [`OnlineSource`]'s: each scan and rip has its own source, and an
+/// upload of the same disc may still be on its way.
+static TAKEN_UP: Mutex<BTreeMap<(String, String, String), Instant>> = Mutex::new(BTreeMap::new());
+
+/// Whether `name` is to be sent now. Not when it was a short time ago, or still is being sent.
+fn take_up(base_url: &str, disc_hash: &str, name: &str) -> bool {
+    let mut taken = TAKEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    taken.retain(|_, since| since.elapsed() < ID_LIFETIME);
+    let of = (base_url.to_owned(), disc_hash.to_owned(), name.to_owned());
+    taken.insert(of, Instant::now()).is_none()
+}
+
+/// It was not sent after all, so that a later scan does it.
+fn give_up(base_url: &str, disc_hash: &str, name: &str) {
+    let of = (base_url.to_owned(), disc_hash.to_owned(), name.to_owned());
+    let mut taken = TAKEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    taken.remove(&of);
 }
 
 /// One lookup of the keys of a disc. It runs on the caller's thread, where the disc can be
@@ -66,6 +144,8 @@ pub(super) struct Lookup<'a> {
     pub(super) ctx: &'a dyn ResolveCtx,
     pub(super) samples: DecodeSampleSet,
     pub(super) halt: &'a Halt,
+    /// The BD+ files could not be read: not tried again.
+    pub(super) bdplus_unreadable: Cell<bool>,
 }
 
 impl Lookup<'_> {
@@ -98,14 +178,14 @@ impl Lookup<'_> {
     // leads to a failure is not used again.
     fn known_id(&self) -> Option<String> {
         let mut known = self.source.known();
-        let (id, since) = known.ids.remove(&(self.kind, self.disc_hash.clone()))?;
+        let (id, since) = known.remove(&(self.kind, self.disc_hash.clone()))?;
         (since.elapsed() < ID_LIFETIME).then_some(id)
     }
 
     fn remember(&self, id: &str) {
         let of = (self.kind, self.disc_hash.clone());
         let mut known = self.source.known();
-        known.ids.insert(of, (id.to_owned(), Instant::now()));
+        known.insert(of, (id.to_owned(), Instant::now()));
     }
 
     // Asks for the keys, and once more after sending what a 409 says is missing.
@@ -136,16 +216,21 @@ impl Lookup<'_> {
         for name in names {
             let body = match self.part(name).map_err(|e| (e, None))? {
                 Some(body) => body,
-                None if insists => Vec::new(),
+                None if insists => Vec::new().into(),
                 None => continue,
             };
+            // So that `later` does not send it again.
+            take_up(&self.source.base_url, &self.disc_hash, name);
             let (id, name) = (id.to_owned(), name.clone());
-            uploads.push(self.start(move |e, halt| put(e, &id, &name, &body, halt))?);
+            uploads.push(self.start(move |e, halt| put(e, &id, &name, body, halt))?);
         }
         let mut result = Ok(());
         for upload in &uploads {
             let given = self.finish(upload);
-            result = result.and(given);
+            if matches!(given, Ok(Given::Unreadable)) {
+                self.bdplus_unreadable.set(true);
+            }
+            result = result.and(given.map(drop));
             self.halt.check().map_err(|e| (e, None))?;
         }
         result
@@ -153,23 +238,20 @@ impl Lookup<'_> {
 
     // The body of `name`, empty for what the disc does not have and for an unknown name.
     // `None`: it has it, but it cannot be read.
-    fn part(&self, name: &str) -> Result<Option<Vec<u8>>, Error> {
-        Ok(Some(match name {
+    fn part(&self, name: &str) -> Result<Option<Upload>, Error> {
+        let bytes = match name {
             "samples" => self.samples.units().concat(),
             "key_file" => self.ctx.unit_key_ro().to_vec(),
             // libfreemkv reads 64 MiB of an MKB at most, the protocol's limit.
             "mkb" => self.ctx.mkb().unwrap_or_default().to_vec(),
             "volume_id" => self.ctx.vid().map(|v| v.0.to_vec()).unwrap_or_default(),
-            "bdplus" => match self.ctx.bdplus_files().map(|files| tar(&files)) {
-                Ok(Some(tar)) => tar,
+            "bdplus" if self.bdplus_unreadable.get() => return Ok(None),
+            "bdplus" => match self.ctx.bdplus_files().map(tar) {
+                Ok(Some(tar)) => return Ok(Some(tar)),
                 Err(Error::Halted) => return Err(Error::Halted),
                 failed => {
-                    tracing::warn!(
-                        target: "freemkv::keysource",
-                        error_code = failed.err().map(|e| e.code()),
-                        "the disc's BD+ files cannot be read whole, so they are not sent to the \
-                         key service; a later scan can send them"
-                    );
+                    self.bdplus_unreadable.set(true);
+                    log_unreadable(failed.err());
                     return Ok(None);
                 }
             },
@@ -181,24 +263,30 @@ impl Lookup<'_> {
                 );
                 Vec::new()
             }
-        }))
+        };
+        Ok(Some(bytes.into()))
     }
 
-    // Reads what `later` names now, while nothing else reads the disc, and sends it in the
+    // Gets what `later` names now, while nothing else reads the disc, and sends it in the
     // background. Only a Stop is an error.
     fn send_later(&self, opened: &Opened) -> Step<()> {
+        let base_url = &self.source.base_url;
         let mut bodies = Vec::new();
-        for name in opened.later.iter().filter(|n| !opened.need.contains(n)) {
-            let of = (self.disc_hash.clone(), name.clone());
-            if !self.source.known().later.insert(of) {
+        for name in &opened.later {
+            if !take_up(base_url, &self.disc_hash, name) {
                 continue;
             }
-            if let Some(body) = self.part(name).map_err(|e| (e, None))? {
-                bodies.push((name.clone(), body));
+            match self.part(name) {
+                Ok(Some(body)) => bodies.push((name.clone(), body)),
+                other => {
+                    give_up(base_url, &self.disc_hash, name);
+                    other.map_err(|e| (e, None))?;
+                }
             }
         }
         if !bodies.is_empty() {
-            send_in_background(self.source.endpoint(), opened.id.clone(), bodies);
+            let (endpoint, disc_hash) = (self.source.endpoint(), self.disc_hash.clone());
+            send_in_background(endpoint, disc_hash, opened.id.clone(), bodies);
         }
         Ok(())
     }
@@ -295,7 +383,13 @@ pub(super) fn read_opened(
 }
 
 // `PUT /v1/disc/<id>/<name>`: here it is.
-pub(super) fn put(endpoint: &Endpoint, id: &str, name: &str, body: &[u8], halt: &Halt) -> Step<()> {
+pub(super) fn put(
+    endpoint: &Endpoint,
+    id: &str,
+    name: &str,
+    mut body: Upload,
+    halt: &Halt,
+) -> Step<Given> {
     // The id must not be logged, and a name the service made up need not be.
     let label = match name {
         "samples" => "/v1/disc/<id>/samples",
@@ -306,16 +400,27 @@ pub(super) fn put(endpoint: &Endpoint, id: &str, name: &str, body: &[u8], halt: 
         _ => "/v1/disc/<id>/<unknown name>",
     };
     let path = format!("/v1/disc/{id}/{name}");
-    let body = Payload::Bytes(body);
-    step(
-        endpoint.request(label, &path, body, || !halt.is_cancelled()),
-        read_taken,
-    )
+    let payload = Payload::Upload(&mut body);
+    let sent = endpoint.request(label, &path, payload, || !halt.is_cancelled());
+    if body.broken {
+        log_unreadable(None);
+        return Ok(Given::Unreadable);
+    }
+    step(sent, read_taken)
 }
 
-pub(super) fn read_taken(resp: ureq::http::Response<ureq::Body>) -> Result<(), Error> {
+fn log_unreadable(err: Option<Error>) {
+    tracing::warn!(
+        target: "freemkv::keysource",
+        error_code = err.map(|e| e.code()),
+        "the disc's BD+ files cannot be read whole, so they are not sent to the key service; a \
+         later scan can send them"
+    );
+}
+
+pub(super) fn read_taken(resp: ureq::http::Response<ureq::Body>) -> Result<Given, Error> {
     match resp.status().as_u16() {
-        204 => Ok(()),
+        204 => Ok(Given::Taken),
         404 => {
             tracing::info!(
                 target: "freemkv::keysource",
@@ -324,7 +429,7 @@ pub(super) fn read_taken(resp: ureq::http::Response<ureq::Body>) -> Result<(), E
                 http_status = 404,
                 "the key service did not take what it asked for"
             );
-            Ok(())
+            Ok(Given::NotTaken)
         }
         status => Err(http_failure(status)),
     }
@@ -477,76 +582,83 @@ fn parse_keys(body: &[u8], kind: KeyKind) -> Result<Vec<UnitKey>, &'static str> 
 
 /// `files` as a tar without folders (POSIX ustar), which is empty when there are none. `None`:
 /// it would be too large, or a name does not fit.
-pub(super) fn tar(files: &[DiscFile]) -> Option<Vec<u8>> {
-    const BLOCK: usize = 512;
+pub(super) fn tar(files: Vec<DiscFile>) -> Option<Upload> {
+    const BLOCK: u64 = 512;
     if files.is_empty() {
-        return Some(Vec::new());
+        return Some(Vec::new().into());
     }
-    let size: usize = files
-        .iter()
-        .map(|(_, data)| BLOCK + data.len().next_multiple_of(BLOCK))
-        .sum();
-    // Two empty blocks end it.
-    let size = size + 2 * BLOCK;
-    if size > MAX_BDPLUS_BYTES {
-        return None;
-    }
-    let mut tar = Vec::with_capacity(size);
-    for (name, data) in files {
-        if name.len() > 100 || name.contains(['/', '\0']) {
+    let zeros = |n: u64| -> Part { (n, Box::new(io::repeat(0))) };
+    let mut parts: VecDeque<Part> = VecDeque::new();
+    for file in files {
+        let (name, bytes) = (file.name.as_bytes(), file.bytes);
+        if name.len() > 100 || name.contains(&b'/') || name.contains(&0) || bytes > MAX_BDPLUS_BYTES
+        {
             return None;
         }
-        let mut header = [0u8; BLOCK];
+        let mut header = [0u8; BLOCK as usize];
         let mut field = |at: usize, text: &[u8]| header[at..at + text.len()].copy_from_slice(text);
-        field(0, name.as_bytes());
+        field(0, name);
         field(100, b"0000644\0"); // mode
         field(108, b"0000000\0"); // owner
         field(116, b"0000000\0"); // group
-        field(124, format!("{:011o}\0", data.len()).as_bytes());
+        field(124, format!("{bytes:011o}\0").as_bytes());
         field(136, b"00000000000\0"); // time
         field(148, b"        "); // the checksum is taken with spaces in its place
         field(156, b"0"); // a file
         field(257, b"ustar\x0000");
         let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
         header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-        tar.extend_from_slice(&header);
-        tar.extend_from_slice(data);
-        tar.resize(tar.len().next_multiple_of(BLOCK), 0);
+        parts.push_back((BLOCK, Box::new(Cursor::new(header))));
+        parts.push_back((bytes, file.data));
+        parts.push_back(zeros(bytes.next_multiple_of(BLOCK) - bytes));
     }
-    tar.resize(size, 0);
-    Some(tar)
+    // Two empty blocks end it.
+    parts.push_back(zeros(2 * BLOCK));
+    Some(Upload::new(parts)).filter(|tar| tar.bytes <= MAX_BDPLUS_BYTES)
 }
 
-// One upload nobody waits for. It leaves one debug line, whatever becomes of it.
-pub(super) fn send_one_later(endpoint: &Endpoint, id: &str, name: &str, body: &[u8]) {
+// One upload nobody waits for, and whether the service took it. It leaves one debug line,
+// whatever becomes of it.
+pub(super) fn send_one_later(endpoint: &Endpoint, id: &str, name: &str, body: Upload) -> bool {
     let halt = Halt::new();
     let Ok(_slot) = acquire_query_slot(&slot_host(&endpoint.base_url), &halt) else {
-        return;
+        return false;
     };
-    let start = Instant::now();
+    let (start, bytes) = (Instant::now(), body.bytes);
     let sent = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
         put(endpoint, id, name, body, &halt)
     });
+    let given = sent.as_ref().ok();
     tracing::debug!(
         target: "freemkv::keysource",
         name,
-        bytes = body.len(),
-        error_code = sent.err().map(|(e, _)| e.code()),
+        bytes,
+        ?given,
+        error_code = sent.as_ref().err().map(|(e, _)| e.code()),
         elapsed_ms = start.elapsed().as_millis() as u64,
         "sent the key service what it asked for afterwards, or tried to"
     );
+    given == Some(&Given::Taken)
 }
 
 // Sends `bodies` on a thread nobody waits for: no Stop, no progress, and it ends with the
-// program. One disc at a time, so that key lookups always have the host's other slots.
-fn send_in_background(endpoint: Endpoint, id: String, bodies: Vec<(String, Vec<u8>)>) {
+// program. One disc at a time, however long that takes, so that the lookups of other discs
+// always have the host's other slots.
+fn send_in_background(
+    endpoint: Endpoint,
+    disc_hash: String,
+    id: String,
+    bodies: Vec<(String, Upload)>,
+) {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let spawned = std::thread::Builder::new()
         .name("keysource-later".into())
         .spawn(move || {
             let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
             for (name, body) in bodies {
-                send_one_later(&endpoint, &id, &name, &body);
+                if !send_one_later(&endpoint, &id, &name, body) {
+                    give_up(&endpoint.base_url, &disc_hash, &name);
+                }
             }
         });
     if spawned.is_err() {

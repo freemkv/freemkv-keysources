@@ -1,6 +1,6 @@
 //! Online key-service source: the client of the key service protocol, version 1 (PROTOCOL.md).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,7 +20,7 @@ use ureq::unversioned::transport::{
 };
 
 mod disc;
-use disc::{KeyKind, Known, Lookup, protocol_hash};
+use disc::{KeyKind, Known, Lookup, Upload, protocol_hash};
 
 /// Connect bound, TLS handshake included (stop-design-v5 T15: "10 s with no answer").
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -981,6 +981,7 @@ impl OnlineSource {
             ctx,
             samples,
             halt,
+            bdplus_unreadable: Default::default(),
         };
         let (answer, reachability) = match lookup.run() {
             Ok((keys, reachability)) => (Ok(keys), Some(reachability)),
@@ -1013,7 +1014,7 @@ enum Payload<'a> {
     /// A POST.
     Json(&'a str),
     /// A PUT.
-    Bytes(&'a [u8]),
+    Upload(&'a mut Upload),
 }
 
 /// Where a request goes and with what token.
@@ -1118,11 +1119,11 @@ impl Endpoint {
             return Err(Error::Halted);
         }
         let url = format!("{base_url}{url_path}");
-        let body_bytes = match body {
+        let body_bytes = match &body {
             Payload::None => 0,
-            Payload::Json(text) => text.len(),
-            Payload::Bytes(bytes) => bytes.len(),
-        } as u64;
+            Payload::Json(text) => text.len() as u64,
+            Payload::Upload(upload) => upload.bytes,
+        };
         tracing::info!(
             target: "freemkv::keysource",
             phase = "keyserver_request",
@@ -1144,10 +1145,11 @@ impl Endpoint {
                 .authorised(agent.post(&url))
                 .header("Content-Type", "application/json")
                 .send(text.as_bytes()),
-            Payload::Bytes(bytes) => self
+            Payload::Upload(upload) => self
                 .authorised(agent.put(&url))
                 .header("Content-Type", "application/octet-stream")
-                .send(bytes),
+                .header("Content-Length", upload.bytes)
+                .send(ureq::SendBody::from_reader(upload)),
         })
     }
 }

@@ -1,11 +1,13 @@
 //! The exchange about one disc, with a key service on loopback that follows PROTOCOL.md.
 
 use super::super::disc::{
-    MAX_BDPLUS_BYTES, MAX_NAMES, open, parse_missing, parse_opened, put, read_opened, read_taken,
-    send_one_later, tar,
+    Given, MAX_BDPLUS_BYTES, MAX_NAMES, open, parse_missing, parse_opened, put, read_opened,
+    read_taken, send_one_later, tar,
 };
 use super::*;
 use libfreemkv::error as codes;
+use std::collections::BTreeSet;
+use std::io::Cursor;
 
 // ── The examples of `tests/protocol` ───────────────────────────────────
 
@@ -63,12 +65,24 @@ impl ResolveCtx for ExampleDisc {
         example_bytes!("key_file.bin")
     }
     fn bdplus_files(&self) -> Result<Vec<DiscFile>, Error> {
-        Ok(files_in(example_bytes!("bdplus.tar")))
+        Ok(disc_files(files_in(example_bytes!("bdplus.tar"))))
     }
 }
 
+/// Files by name and bytes.
+type Files = Vec<(String, Vec<u8>)>;
+
+fn disc_files(files: Files) -> Vec<DiscFile> {
+    let file = |(name, data): (String, Vec<u8>)| DiscFile {
+        name,
+        bytes: data.len() as u64,
+        data: Box::new(Cursor::new(data)),
+    };
+    files.into_iter().map(file).collect()
+}
+
 // The files in a tar, read as any other program does.
-fn files_in(tar: &[u8]) -> Vec<DiscFile> {
+fn files_in(tar: &[u8]) -> Files {
     let text = |b: &[u8]| {
         let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
         String::from_utf8(b[..end].to_vec()).expect("text")
@@ -247,7 +261,9 @@ fn openapi_json_describes_what_the_client_sends_and_accepts() {
         ("/v1/disc", "post", |s| {
             read_opened(reply(s, example!("disc-answer.json")), true).map(drop)
         }),
-        ("/v1/disc/{id}/{name}", "put", |s| read_taken(reply(s, ""))),
+        ("/v1/disc/{id}/{name}", "put", |s| {
+            read_taken(reply(s, "")).map(drop)
+        }),
         ("/v1/disc/{id}/keys", "get", |s| {
             let body = match s {
                 409 => example!("missing-answer.json"),
@@ -388,7 +404,7 @@ fn what_the_disc_does_not_have_and_an_unknown_name_get_an_empty_body() {
     };
     assert_eq!(src.get_unit_keys(&disc).unwrap().len(), 1);
     for name in need {
-        assert_eq!(bodies_of(&seen, name), [Vec::new()], "{name}");
+        assert_eq!(bodies_of(&seen, name), [Vec::<u8>::new()], "{name}");
     }
 }
 
@@ -675,16 +691,16 @@ fn a_stop_while_the_bdplus_files_are_read_is_a_stop() {
 
 // ── Afterwards: what `later` names ─────────────────────────────────────
 
-fn two_files() -> Result<Vec<DiscFile>, Error> {
-    Ok(vec![
+fn two_files() -> Files {
+    vec![
         ("00000.svm".into(), vec![7; 1000]),
         ("00001.svm".into(), b"short".to_vec()),
-    ])
+    ]
 }
 
 fn bdplus_disc() -> GuardCtx {
     GuardCtx {
-        bdplus: two_files,
+        bdplus: || Ok(disc_files(two_files())),
         ..Default::default()
     }
 }
@@ -703,7 +719,7 @@ fn the_bdplus_files_are_sent_whatever_the_answer_was() {
         assert!(eventually(Duration::from_secs(5), sent), "{host}");
         assert_eq!(
             files_in(&bodies_of(&seen, "bdplus")[0]),
-            two_files().unwrap(),
+            two_files(),
             "{host}"
         );
     }
@@ -718,10 +734,7 @@ fn a_service_that_needs_the_bdplus_files_gets_them_before_the_question() {
         asked(&seen)[1..],
         ["PUT /v1/disc/<id>/bdplus", "GET /v1/disc/<id>/keys"]
     );
-    assert_eq!(
-        files_in(&bodies_of(&seen, "bdplus")[0]),
-        two_files().unwrap()
-    );
+    assert_eq!(files_in(&bodies_of(&seen, "bdplus")[0]), two_files());
 }
 
 #[test]
@@ -742,12 +755,13 @@ fn nobody_waits_for_what_is_sent_afterwards() {
     assert_eq!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().len(), 1);
 }
 
-// A lookup of both types of key, and one with other samples, all name the files again.
+// A lookup of both types of key, and the rip after the scan with its own source, all are asked
+// for the files again.
 #[test]
 fn the_bdplus_files_of_a_disc_are_read_and_sent_once() {
     let (addr, seen) = service(&["samples"], &["bdplus"], (404, ""));
-    let src = source_via("once.test", T_IDLE, move || Ok(vec![addr]));
     for _ in 0..2 {
+        let src = source_via("once.test", T_IDLE, move || Ok(vec![addr]));
         assert!(src.get_unit_keys(&bdplus_disc()).unwrap().is_empty());
         assert!(src.get_fmts_indexes(&bdplus_disc()).unwrap().is_empty());
     }
@@ -755,6 +769,22 @@ fn the_bdplus_files_of_a_disc_are_read_and_sent_once() {
     assert!(eventually(Duration::from_secs(5), || sent() == 1));
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(sent(), 1);
+}
+
+#[test]
+fn bdplus_files_that_did_not_arrive_are_sent_by_a_later_scan() {
+    let (addr, seen) = key_service(|r| match r.asked().split(' ').next() {
+        Some("POST") => (200, opened(&["samples"], &["bdplus"])),
+        Some("PUT") if r.asked().ends_with("bdplus") => (503, String::new()),
+        Some("PUT") => (204, String::new()),
+        _ => (404, String::new()),
+    });
+    let sent_again = || {
+        let src = source_via("sent-again.test", T_IDLE, move || Ok(vec![addr]));
+        assert!(src.get_unit_keys(&bdplus_disc()).unwrap().is_empty());
+        bodies_of(&seen, "bdplus").len() >= 2
+    };
+    assert!(eventually(Duration::from_secs(5), sent_again));
 }
 
 // "As if it were whole" would spoil what the service has of the disc: a later scan sends it.
@@ -782,6 +812,46 @@ fn bdplus_files_that_cannot_be_read_are_not_sent() {
     }
 }
 
+// The files of an image are read while they are sent, so a damaged one shows only then. The
+// service has the size and misses the end: it cannot take the body for a whole one.
+#[test]
+fn an_upload_whose_file_turns_out_to_be_unreadable_is_broken_off() {
+    let disc = GuardCtx {
+        bdplus: || {
+            let mut files = disc_files(two_files());
+            files[1].bytes += 1;
+            Ok(files)
+        },
+        ..Default::default()
+    };
+    let (addr, _) = service(&["samples", "bdplus"], &[], (200, KEYS));
+    let src = source_via("broken-off.test", T_IDLE, move || Ok(vec![addr]));
+    assert_eq!(src.get_unit_keys(&disc).unwrap().len(), 1);
+
+    let tar = tar(disc.bdplus_files().unwrap()).expect("a tar");
+    let given = put(&src.endpoint(), ID, "bdplus", tar, &Halt::new());
+    assert!(matches!(given, Ok(Given::Unreadable)));
+}
+
+// `null` is no list, as if the field was not there.
+#[test]
+fn a_list_that_is_null_names_nothing() {
+    let (addr, seen) = key_service(|r| match r.asked().split(' ').next() {
+        Some("POST") => (
+            200,
+            format!(r#"{{"id":"{ID}","need":["samples"],"later":null}}"#),
+        ),
+        Some("PUT") => (204, String::new()),
+        _ => (200, KEYS.into()),
+    });
+    let src = source_via("null.test", T_IDLE, move || Ok(vec![addr]));
+    assert_eq!(src.get_unit_keys(&bdplus_disc()).unwrap().len(), 1);
+    assert_eq!(asked(&seen).len(), 3);
+    let nothing = format!(r#"{{"id":"{ID}","need":null,"later":null}}"#);
+    assert!(parse_opened(nothing.as_bytes()).is_ok_and(|o| o.need.is_empty()));
+    assert!(parse_missing(br#"{"need":null}"#).is_err());
+}
+
 #[test]
 fn nothing_is_sent_afterwards_when_the_service_gave_no_answer() {
     let (addr, seen) = key_service(|r| match r.asked().split(' ').next() {
@@ -804,27 +874,36 @@ fn the_tar_holds_each_file_byte_for_byte() {
     let example = example_bytes!("bdplus.tar");
     let files = files_in(example);
     assert_eq!(files.len(), 2);
-    assert!(tar(&files).expect("a tar") == example);
+    assert!(made_tar(files) == example);
 
     for size in [0, 1, 511, 512, 513] {
         let files = vec![("a.svm".to_string(), vec![9; size]); 2];
-        let made = tar(&files).expect("a tar");
+        let made = made_tar(files.clone());
         assert_eq!(files_in(&made), files, "{size}");
         assert_eq!(made.len() % 512, 0);
         assert!(made[made.len() - 1024..].iter().all(|&b| b == 0));
     }
-    assert_eq!(tar(&[]), Some(Vec::new()), "a disc without BD+");
+    assert!(made_tar(Vec::new()).is_empty(), "a disc without BD+");
+}
+
+fn made_tar(files: Files) -> Vec<u8> {
+    let mut upload = tar(disc_files(files)).expect("a tar");
+    let (bytes, mut made) = (upload.bytes, Vec::new());
+    upload.read_to_end(&mut made).expect("it can be read");
+    assert_eq!(bytes, made.len() as u64);
+    made
 }
 
 #[test]
 fn a_tar_that_cannot_be_right_is_not_made() {
-    let named = |name: &str| tar(&[(name.to_string(), vec![1])]);
-    assert!(named(&"n".repeat(100)).is_some());
+    let named = |name: &str| tar(disc_files(vec![(name.to_string(), vec![1])])).is_some();
+    assert!(named(&"n".repeat(100)));
     for name in ["BACKUP/00000.svm", "a\0b", &"n".repeat(101)] {
-        assert_eq!(named(name), None, "{name:?}");
+        assert!(!named(name), "{name:?}");
     }
-    let large = |size| [("a.svm".to_string(), vec![0; size])];
-    assert_eq!(tar(&large(MAX_BDPLUS_BYTES)), None);
+    let mut large = disc_files(vec![("a.svm".into(), Vec::new())]);
+    large[0].bytes = MAX_BDPLUS_BYTES;
+    assert!(tar(large).is_none());
 }
 
 // ── The log ────────────────────────────────────────────────────────────
@@ -858,8 +937,9 @@ fn the_log_tells_the_two_refusals_apart_and_holds_no_id_token_or_key() {
     assert!(no_key.contains("no key for this disc"), "{no_key}");
     let rest = log_of(|| {
         assert!(open(&good, KeyKind::Unit, hash, &halt).is_ok());
-        assert!(put(&good, ID, "samples", &[1, 2, 3], &halt).is_ok());
-        assert!(put(&bad, ID, "mkb", &[], &halt).is_ok());
+        let body = || vec![1, 2, 3].into();
+        assert!(put(&good, ID, "samples", body(), &halt).is_ok_and(|g| g == Given::Taken));
+        assert!(put(&bad, ID, "mkb", body(), &halt).is_ok_and(|g| g == Given::NotTaken));
         assert!(ask_keys(&good, KeyKind::Unit, ID, &halt).is_ok());
     });
     assert!(rest.contains("/v1/disc/<id>/samples"), "{rest}");
@@ -879,7 +959,9 @@ fn the_log_tells_the_two_refusals_apart_and_holds_no_id_token_or_key() {
 fn a_failed_upload_afterwards_is_one_debug_line() {
     let refused: SocketAddr = ([127, 0, 0, 1], 1).into();
     let down = source_via("log-later.test", T_IDLE, move || Ok(vec![refused])).endpoint();
-    let log = log_of(|| send_one_later(&down, ID, "bdplus", &[1, 2, 3]));
+    let log = log_of(|| {
+        assert!(!send_one_later(&down, ID, "bdplus", vec![1, 2, 3].into()));
+    });
     let lines: Vec<_> = log.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(lines.len(), 1, "{log}");
     assert!(lines[0].starts_with("DEBUG") && lines[0].contains("error_code"));
