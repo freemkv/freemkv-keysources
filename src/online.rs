@@ -1076,10 +1076,9 @@ impl Endpoint {
         self.request(path, path, Payload::None, may_send)
     }
 
-    // One request to `url_path`, which is `path` in the log. `may_send` is asked once,
-    // after the host lookup and right before the connection; when it says no, nothing is sent
-    // and this is `Halted`. The caller has passed `OnlineSource::check_config`. SECURITY: never
-    // log the body, the token, or `url_path`, which may hold a disc's id.
+    // One request to `url_path`, which is `path` in the log. `may_send` is asked once, right
+    // before the connection; on a no nothing is sent and this is `Halted`. SECURITY: never log
+    // the body, the token, or `url_path`, which may hold a disc's id.
     fn request(
         &self,
         path: &'static str,
