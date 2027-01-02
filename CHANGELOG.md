@@ -4,7 +4,15 @@
 
 ### Added
 
-- **The online key service can supply the host certificate a stock drive needs to give its Volume ID.** `OnlineSource` asks `/hostcert` beside the configured `/decode` URL, with the same token and nothing about the disc or drive. The answer is kept in memory only and shared by all drives until 00:00 UTC, so a running program makes one request a day, or two when the first got no answer. Without an answer the scan goes on after 15 seconds at most; a Stop ends the wait at once.
+- **The online key service can supply the host certificate a stock drive needs to give its Volume ID.** `OnlineSource` asks for it with the token and nothing about the disc or drive. The answer is kept in memory only and shared by all drives until 00:00 UTC, so a running program makes one request a day, or two when the first got no answer. Without an answer the scan goes on after 15 seconds at most; a Stop ends the wait at once.
+- The key service protocol is documented in PROTOCOL.md, so that anyone can run a service, with example requests and answers in `tests/protocol`.
+
+### Changed
+
+- **`OnlineSource` speaks version 1 of the key service protocol, and no other.** The configured URL is the base address of the service. One that ends in `/decode`, as before, works on without a change; one with a `?` or `#` is refused.
+- A key service may answer with Unit Keys only. A VUK in the local `keydb.cfg` still works.
+- The title of the disc is no longer sent to the key service.
+- HTTP 408, 422 and 425 from a key service now mean that the URL is wrong (E7041).
 
 ### Fixed
 

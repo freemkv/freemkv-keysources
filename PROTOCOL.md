@@ -7,12 +7,16 @@ client sends and accepts. How a service finds a key is its own business.
 ## Basics
 
 - The user enters a base address, such as `https://keys.example` or
-  `https://example.org/my-keys`. The paths below are added to it.
+  `https://example.org/my-keys`. The paths below are added to it. It has no `?` or `#`. A `/` at
+  its end is dropped, and so is `/decode`, with which addresses ended before version 1.
 - HTTPS only. Redirects are not followed. HTTP proxies are not used.
 - With a token, every request has `Authorization: Bearer <token>`.
+- The body of a request is JSON, with `Content-Type: application/json`.
 - Keys, the Volume ID and certificates are hex without `0x`. Files and samples are standard
   Base64.
 - Ignore fields you do not know. The client does the same.
+- [tests/protocol](tests/protocol) has an example of every request and answer, to test a service
+  with.
 
 | Request | Purpose | Answer |
 |---|---|---|
@@ -55,6 +59,10 @@ that the token is good and the disc has no key, and anything else that the token
 | `volume_id` | 16 bytes. Absent when it is not known, as with many disc images |
 | `samples` | 8 to 64 encrypted pieces of the disc's content, 6,144 bytes each. For `segment` they come from segments of index 1 |
 
+Without a key file or 8 samples the client asks nothing. In a segment only every other piece opens
+with the segment's key, and the client does not know which half: when one half gets no key, it asks
+again with the other.
+
 Try a key on the samples before you return it.
 
 Answer with the Unit Keys of the disc, all that the service has. Only Unit Keys are accepted, no
@@ -64,7 +72,8 @@ Volume Unique Key or any other key they are made from:
 { "keys": [{ "key": "00112233445566778899aabbccddeeff" }] }
 ```
 
-For `segment`, each key has the index of its segments, 1 to 32, and the list must be complete:
+For `segment`, each key has the index of its segments, 1 to 32. The list must be complete, in any
+order: a gap or a repeat makes it unreadable.
 
 ```json
 { "keys": [{ "index": 1, "key": "…" }, { "index": 2, "key": "…" }] }
@@ -83,7 +92,8 @@ Some drives open a disc only for a host certificate. The client asks only when i
 
 `certificate` is an AACS 1.0 host certificate of 92 bytes, and `private_key` its key of 20
 bytes. The answer is at most 4 KiB. A scan waits up to 15 seconds and then goes on without one.
-The client keeps the answer, a 404 too, for the rest of the UTC day.
+The client keeps the answer, a 404 too, for the rest of the UTC day. After a 5xx or no answer at all
+it asks once more, for the next scan that needs one.
 
 ## Limits
 

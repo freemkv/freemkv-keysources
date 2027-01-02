@@ -12,10 +12,9 @@ does all key derivation.
 - `KeydbSource` reads a local `keydb.cfg`. It can also save and update the file
   from a downloaded `.zip` or `.gz`. `KeydbSource::shared(path)` gives every
   caller in a process one cached index of the file.
-- `OnlineSource` queries a remote key service over HTTPS. When the service's URL
-  ends in `/decode`, it also asks `/hostcert` beside it for a host certificate, at
-  most once per UTC day (once more when no answer came). To run a service of your
-  own, see [PROTOCOL.md](PROTOCOL.md).
+- `OnlineSource` asks a remote key service over HTTPS for the keys of a disc, and for
+  the host certificate that some drives need. Any service that follows
+  [PROTOCOL.md](PROTOCOL.md) will do; `tests/protocol` has examples to test one with.
 - `MultiSource` tries several sources in order.
 - `keydb_format` exposes the `keydb.cfg` parser (`KeyDb`, `DiscEntry`).
 
