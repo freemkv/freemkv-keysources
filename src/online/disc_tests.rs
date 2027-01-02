@@ -12,16 +12,14 @@ use std::io::Cursor;
 // ── The examples of `tests/protocol` ───────────────────────────────────
 
 /// An example for those who write a service. The client is tested with the same file.
-macro_rules! example {
-    ($name:literal) => {
-        include_str!(concat!("../../tests/protocol/", $name))
-    };
+fn example(name: &str) -> &'static str {
+    std::str::from_utf8(example_bytes(name)).expect("UTF-8")
 }
 
-macro_rules! example_bytes {
-    ($name:literal) => {
-        include_bytes!(concat!("../../tests/protocol/", $name)).as_slice()
-    };
+fn example_bytes(name: &str) -> &'static [u8] {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/protocol/").to_owned() + name;
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    bytes.leak()
 }
 
 /// The disc of the examples.
@@ -46,13 +44,11 @@ impl ResolveCtx for ExampleDisc {
         &self.hash
     }
     fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
-        let vid = example_bytes!("volume_id.bin")
-            .try_into()
-            .expect("16 bytes");
+        let vid = example_bytes("volume_id.bin").try_into().expect("16 bytes");
         Some(libfreemkv::aacs::types::Vid(vid))
     }
     fn mkb(&self) -> Result<&[u8], Error> {
-        Ok(example_bytes!("mkb.bin"))
+        Ok(example_bytes("mkb.bin"))
     }
     fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
         Ok(&[])
@@ -62,10 +58,10 @@ impl ResolveCtx for ExampleDisc {
         Ok(samples.map(<[u8]>::to_vec).collect())
     }
     fn unit_key_ro(&self) -> &[u8] {
-        example_bytes!("key_file.bin")
+        example_bytes("key_file.bin")
     }
     fn bdplus_files(&self) -> Result<Vec<DiscFile>, Error> {
-        Ok(disc_files(files_in(example_bytes!("bdplus.tar"))))
+        Ok(disc_files(files_in(example_bytes("bdplus.tar"))))
     }
 }
 
@@ -105,21 +101,21 @@ fn the_client_sends_the_examples_and_reads_the_example_answers() {
         (
             KeyKind::Unit,
             "example-unit.test",
-            example!("unit-request.json"),
-            example_bytes!("unit-samples.bin"),
-            example!("unit-answer.json"),
+            example("unit-request.json"),
+            example_bytes("unit-samples.bin"),
+            example("unit-answer.json"),
         ),
         (
             KeyKind::Segment,
             "example-segment.test",
-            example!("segment-request.json"),
-            example_bytes!("segment-samples.bin"),
-            example!("segment-answer.json"),
+            example("segment-request.json"),
+            example_bytes("segment-samples.bin"),
+            example("segment-answer.json"),
         ),
     ] {
         let disc = ExampleDisc::of(request, samples);
         let (addr, seen) = key_service(move |r| match r.method() {
-            "POST" => (200, example!("disc-answer.json").into()),
+            "POST" => (200, example("disc-answer.json").into()),
             "PUT" => (204, String::new()),
             _ => (200, answer.into()),
         });
@@ -154,10 +150,10 @@ fn the_client_sends_the_examples_and_reads_the_example_answers() {
         assert_eq!(json(&sent[0].body), json(request.as_bytes()));
         for (name, want) in [
             ("samples", samples),
-            ("key_file", example_bytes!("key_file.bin")),
-            ("mkb", example_bytes!("mkb.bin")),
-            ("volume_id", example_bytes!("volume_id.bin")),
-            ("bdplus", example_bytes!("bdplus.tar")),
+            ("key_file", example_bytes("key_file.bin")),
+            ("mkb", example_bytes("mkb.bin")),
+            ("volume_id", example_bytes("volume_id.bin")),
+            ("bdplus", example_bytes("bdplus.tar")),
         ] {
             let put = format!("PUT /v1/disc/<id>/{name}");
             let got: Vec<_> = sent.iter().filter(|r| r.asked() == put).collect();
@@ -169,11 +165,11 @@ fn the_client_sends_the_examples_and_reads_the_example_answers() {
 
 #[test]
 fn the_client_reads_the_other_example_answers() {
-    let sent = Ok(reply(200, example!("host-cert-answer.json")));
+    let sent = Ok(reply(200, example("host-cert-answer.json")));
     let cert = interpret_host_cert(sent).expect("an answer");
     assert_eq!(cert.expect("a certificate").certificate[..4], [2, 0, 0, 92]);
 
-    let missing = read_keys(reply(409, example!("missing-answer.json")), KeyKind::Unit);
+    let missing = read_keys(reply(409, example("missing-answer.json")), KeyKind::Unit);
     assert_eq!(missing.expect("a 409"), Keys::Missing(vec!["mkb".into()]));
 }
 
@@ -222,7 +218,7 @@ fn openapi_json_describes_what_the_client_sends_and_accepts() {
 
     // The requests of one lookup, one connection test and one scan.
     let (addr, seen) = key_service(|r| match r.method() {
-        "POST" => (200, example!("disc-answer.json").into()),
+        "POST" => (200, example("disc-answer.json").into()),
         _ => (404, String::new()),
     });
     let src = cert_source("openapi.test", addr);
@@ -256,20 +252,20 @@ fn openapi_json_describes_what_the_client_sends_and_accepts() {
             interpret_status(Ok(reply(s, ""))).map(drop)
         }),
         ("/v1/disc", "post", |s| {
-            read_opened(reply(s, example!("disc-answer.json")), true).map(drop)
+            read_opened(reply(s, example("disc-answer.json")), true).map(drop)
         }),
         ("/v1/disc/{id}/{name}", "put", |s| {
             read_taken(reply(s, "")).map(drop)
         }),
         ("/v1/disc/{id}/keys", "get", |s| {
             let body = match s {
-                409 => example!("missing-answer.json"),
-                _ => example!("unit-answer.json"),
+                409 => example("missing-answer.json"),
+                _ => example("unit-answer.json"),
             };
             read_keys(reply(s, body), KeyKind::Unit).map(drop)
         }),
         ("/v1/host-cert", "get", |s| {
-            interpret_host_cert(Ok(reply(s, example!("host-cert-answer.json")))).map(drop)
+            interpret_host_cert(Ok(reply(s, example("host-cert-answer.json")))).map(drop)
         }),
     ];
     for (path, method, read) in reads {
@@ -285,36 +281,36 @@ fn openapi_json_describes_what_the_client_sends_and_accepts() {
 
     let request = &api["paths"]["/v1/disc"]["post"]["requestBody"]["content"][JSON]["schema"];
     for example in [
-        example!("unit-request.json"),
-        example!("segment-request.json"),
+        example("unit-request.json"),
+        example("segment-request.json"),
     ] {
         assert_fields(&api, request, &json(example));
     }
     for (path, method, status, example) in [
-        ("/v1/disc", "post", "200", example!("disc-answer.json")),
+        ("/v1/disc", "post", "200", example("disc-answer.json")),
         (
             "/v1/disc/{id}/keys",
             "get",
             "200",
-            example!("unit-answer.json"),
+            example("unit-answer.json"),
         ),
         (
             "/v1/disc/{id}/keys",
             "get",
             "200",
-            example!("segment-answer.json"),
+            example("segment-answer.json"),
         ),
         (
             "/v1/disc/{id}/keys",
             "get",
             "409",
-            example!("missing-answer.json"),
+            example("missing-answer.json"),
         ),
         (
             "/v1/host-cert",
             "get",
             "200",
-            example!("host-cert-answer.json"),
+            example("host-cert-answer.json"),
         ),
     ] {
         let answer = &api["paths"][path][method]["responses"][status];
@@ -798,7 +794,7 @@ fn nothing_is_sent_afterwards_when_the_service_gave_no_answer() {
 #[test]
 fn the_tar_holds_each_file_byte_for_byte() {
     // Made by another program, with the same fields.
-    let example = example_bytes!("bdplus.tar");
+    let example = example_bytes("bdplus.tar");
     let files = files_in(example);
     assert_eq!(files.len(), 2);
     assert!(made_tar(files) == example);
