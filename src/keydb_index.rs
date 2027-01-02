@@ -11,6 +11,7 @@
 //! hash resolves to its LAST row, the parse statistics match, and queries are normalised
 //! exactly like [`KeyDb::find_disc`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -19,7 +20,7 @@ use std::path::Path;
 use crate::exact_hex;
 use crate::keydb_format::{
     DiscEntry, GlobalKeys, KeyDb, MAX_KEYDB_BYTES, ParseStats, disc_row_damaged, disc_row_hash,
-    dispatch_line, not_utf8_error, over_cap_error, stored_hash,
+    dispatch_line, goes_on, join, not_utf8_error, over_cap_error, stored_hash,
 };
 
 // Line offsets are stored as `u32`: every offset is below the load cap.
@@ -63,13 +64,18 @@ fn line_text(raw: &str, first_line: bool) -> &str {
     }
 }
 
+/// `raw` as `String::from_utf8_lossy` has it, and the quick way for UTF-8.
+fn text(raw: &[u8]) -> Cow<'_, str> {
+    std::str::from_utf8(raw).map_or_else(|_| String::from_utf8_lossy(raw), Cow::Borrowed)
+}
+
 impl KeydbIndex {
     /// Index the keydb read from `file` (from its current position, normally the start).
     ///
     /// Errors match [`KeyDb::load`] for the same bytes: the read is capped at
-    /// [`MAX_KEYDB_BYTES`] (over the cap -> `InvalidData`, checked first), and any non-UTF-8
-    /// content -> `InvalidData`. The file is streamed line by line; checking each line's
-    /// UTF-8 is the same as checking the whole file's, since `\n` never occurs inside a
+    /// [`MAX_KEYDB_BYTES`] (over the cap -> `InvalidData`, checked first), and a file that is not
+    /// UTF-8 and has no row -> `InvalidData`. The file is streamed line by line; reading each
+    /// line's UTF-8 is the same as reading the whole file's, since `\n` never occurs inside a
     /// multi-byte sequence.
     pub(crate) fn build(file: &File, path: &Path) -> std::io::Result<Self> {
         let mut reader =
@@ -81,30 +87,13 @@ impl KeydbIndex {
         let mut buf = Vec::new();
         let mut offset: u64 = 0;
         let mut utf8_ok = true;
-        loop {
-            buf.clear();
-            let n = reader.read_until(b'\n', &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let start = offset;
-            offset += n as u64;
-            // After a UTF-8 failure keep reading only to apply the size cap first,
-            // the order `KeyDb::load_counted` reports them in.
-            if !utf8_ok {
-                continue;
-            }
-            let Ok(raw) = std::str::from_utf8(&buf) else {
-                utf8_ok = false;
-                continue;
-            };
-            let Some(line) = dispatch_line(line_text(raw, start == 0), &mut keys, &mut stats)
-            else {
-                continue;
+        let mut take = |line: &str, start: u64| {
+            let Some(line) = dispatch_line(line, &mut keys, &mut stats) else {
+                return;
             };
             let Some(hash) = disc_row_hash(line) else {
                 stats.disc_rejected += 1;
-                continue;
+                return;
             };
             stats.disc_damaged += usize::from(disc_row_damaged(line));
             // `start` is below the cap (asserted above), so it fits in a u32.
@@ -117,11 +106,48 @@ impl KeydbIndex {
                     stats.disc_duplicate += usize::from(odd_rows.insert(hash, at).is_some());
                 }
             }
+        };
+        // A row that goes on in the next line, and where it starts.
+        let mut open: Option<(String, u64)> = None;
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let start = offset;
+            offset += n as u64;
+            // Past the cap nothing counts but that.
+            if offset > MAX_KEYDB_BYTES {
+                continue;
+            }
+            let raw = text(&buf);
+            utf8_ok &= matches!(raw, Cow::Borrowed(_));
+            let line = line_text(&raw, start == 0);
+            if let Some((mut row, at)) = open.take() {
+                let joined = join(&mut row, line);
+                if joined && goes_on(&row) {
+                    open = Some((row, at));
+                    continue;
+                }
+                take(&row, at);
+                if joined {
+                    continue;
+                }
+            }
+            if goes_on(line) {
+                open = Some((line.to_string(), start));
+            } else {
+                take(line, start);
+            }
+        }
+        if let Some((row, at)) = open {
+            take(&row, at);
         }
         if offset > MAX_KEYDB_BYTES {
             return Err(over_cap_error(path));
         }
-        if !utf8_ok {
+        if !utf8_ok && keys.is_empty() && rows.is_empty() && odd_rows.is_empty() {
             return Err(not_utf8_error(path));
         }
 
@@ -175,18 +201,24 @@ impl KeydbIndex {
     }
 }
 
-/// Read and parse the one disc row whose line starts at `offset`. `None` when that line is
-/// not valid UTF-8 or not a disc row: the file changed after it was indexed.
+/// Read and parse the one disc row that starts at `offset`. `None` when there is no disc row: the
+/// file changed after it was indexed.
 fn read_entry(file: &File, offset: u32) -> std::io::Result<Option<DiscEntry>> {
     let mut handle = file;
     handle.seek(SeekFrom::Start(u64::from(offset)))?;
     let mut reader = BufReader::new(Read::take(handle, MAX_KEYDB_BYTES + 1));
     let mut buf = Vec::new();
     reader.read_until(b'\n', &mut buf)?;
-    let Ok(raw) = std::str::from_utf8(&buf) else {
-        return Ok(None);
-    };
-    Ok(KeyDb::parse_disc_entry(line_text(raw, offset == 0).trim()))
+    let mut row = line_text(&text(&buf), offset == 0).to_string();
+    while goes_on(&row) {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0
+            || !join(&mut row, line_text(&text(&buf), false))
+        {
+            break;
+        }
+    }
+    Ok(KeyDb::parse_disc_entry(row.trim()))
 }
 
 #[cfg(test)]

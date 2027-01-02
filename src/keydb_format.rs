@@ -1,12 +1,13 @@
 //! AACS Key Database parsing — KEYDB.cfg format.
 //!
-//! The parser, serialiser and row rules of this crate. libfreemkv's libaacs layer has a small reader
-//! of its own, which finds the keys of one disc as libaacs does.
+//! The parser, serialiser and row rules of this crate. It reads what libaacs reads: tags in any
+//! case, any blanks or none around `|` and `=`, a key in several parts, a row over several lines.
 //! [`crate::KeydbSource`] and its line index run the same row checks as [`KeyDb::parse`], so a
 //! change to which rows load belongs here. [`KeyDb::load`] returns a plain
 //! [`std::io::Result`], not this crate's error.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -14,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::aacs::hex::{
-    parse_hex_bytes, parse_hex_fixed, parse_hex_u8, parse_hex_u16, parse_hex_u32,
+    parse_hex_bytes, parse_hex_fixed, parse_hex_u8, parse_hex_u16, parse_hex_u32, strip_hex_prefix,
 };
 use crate::aacs::types::{DeviceKey, HostCert};
 
@@ -73,6 +74,7 @@ impl fmt::Debug for DiscEntry {
             .field("vid", &self.vid.map(|_| "<redacted>"))
             .field("vuk", &self.vuk.map(|_| "<redacted>"))
             .field("unit_keys_len", &self.unit_keys.len())
+            .field("title_keys_len", &self.title_keys.len())
             .field("mkb_version", &self.mkb_version)
             .field("volume_size", &self.volume_size)
             .field("is_uhd", &self.is_uhd)
@@ -99,7 +101,7 @@ pub struct KeydbHostCert {
 /// A per-disc entry from the key database.
 ///
 /// NO `#[derive(Debug)]`: see the hand-written redacting impl above.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct DiscEntry {
     /// Disc hash (20 bytes, hex). `Arc<str>` so the entry and the
     /// [`KeyDb::disc_entries`] key that points at it share ONE allocation
@@ -117,6 +119,9 @@ pub struct DiscEntry {
     pub vuk: Option<[u8; 16]>,
     /// Unit keys (title keys) indexed by CPS unit number
     pub unit_keys: Vec<NumberedUnitKey>,
+    /// The title keys of an HD DVD (the keydb `T` token), by their number in its key file.
+    /// [`KeyDb::to_keydb_cfg`] does not write them.
+    pub title_keys: Vec<NumberedUnitKey>,
     /// MKB version parsed from the trailing `; MKBv<N>` comment, if present.
     pub mkb_version: Option<u32>,
     /// Volume size in bytes parsed from `VolumeSize: <N>` in the comment.
@@ -125,9 +130,27 @@ pub struct DiscEntry {
     pub is_uhd: bool,
 }
 
-// What follows `name` in `line`, up to the next `|`.
+// What follows `name` in `line`, up to the next `|` or comment.
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-    Some(line.split(name).nth(1)?.split('|').next()?.trim())
+    let value = match line.split(name).nth(1) {
+        Some(value) => value.split('|').next()?,
+        None => line.split('|').find_map(|field| {
+            let (start, value) = field.trim_start().split_at_checked(name.len())?;
+            start.eq_ignore_ascii_case(name).then_some(value)
+        })?,
+    };
+    Some(uncommented(value))
+}
+
+// The digits of `value` in one piece, when they are in several, each with a `0x` or without.
+fn in_one_piece(value: &str) -> Option<String> {
+    let mut parts = value.split_whitespace().map(strip_hex_prefix);
+    let first = parts.next()?;
+    Some([first, parts.next()?].into_iter().chain(parts).collect())
+}
+
+fn fixed<const N: usize>(value: &str) -> Option<[u8; N]> {
+    parse_hex_fixed(value).or_else(|| parse_hex_fixed(&in_one_piece(value)?))
 }
 
 // `value` without the `; comment` glued onto it.
@@ -145,10 +168,10 @@ fn parse_digits_after<T: std::str::FromStr>(text: &str, marker: &str) -> Option<
 // | DK | DEVICE_KEY 0x... | DEVICE_NODE 0x... | KEY_UV 0x... | KEY_U_MASK_SHIFT 0x...
 fn parse_device_key(line: &str) -> Option<DeviceKey> {
     Some(DeviceKey {
-        key: parse_hex_fixed(field(line, "DEVICE_KEY")?)?,
+        key: fixed(field(line, "DEVICE_KEY")?)?,
         node: parse_hex_u16(field(line, "DEVICE_NODE")?)?,
         uv: parse_hex_u32(field(line, "KEY_UV")?)?,
-        u_mask_shift: parse_hex_u8(uncommented(field(line, "KEY_U_MASK_SHIFT")?))?,
+        u_mask_shift: parse_hex_u8(field(line, "KEY_U_MASK_SHIFT")?)?,
     })
 }
 
@@ -156,15 +179,15 @@ fn parse_device_key(line: &str) -> Option<DeviceKey> {
 // position field is present: that is a positioned DK (`parse_device_key`).
 fn parse_orphan_dk(line: &str) -> Option<[u8; 16]> {
     let position = ["DEVICE_NODE", "KEY_UV", "KEY_U_MASK_SHIFT"];
-    if position.iter().any(|name| line.contains(name)) {
+    if position.iter().any(|name| field(line, name).is_some()) {
         return None;
     }
-    parse_hex_fixed(uncommented(field(line, "DEVICE_KEY")?))
+    fixed(field(line, "DEVICE_KEY")?)
 }
 
 // | PK | 0x...
 fn parse_processing_key(line: &str) -> Option<[u8; 16]> {
-    parse_hex_fixed(uncommented(line.split('|').nth(2)?))
+    fixed(uncommented(line.split('|').nth(2)?))
 }
 
 // `| HC | HOST_PRIV_KEY 0x... | HOST_CERT 0x... ; Revoked in MKBv<N>`, or `| HC2 |` for AACS 2.0:
@@ -174,8 +197,10 @@ fn parse_host_cert<const N: usize>(
     line: &str,
     min_cert: usize,
 ) -> Option<([u8; N], Vec<u8>, Option<u32>)> {
-    let private_key = parse_hex_fixed(field(line, "HOST_PRIV_KEY")?)?;
-    let certificate = parse_hex_bytes(uncommented(field(line, "HOST_CERT")?))?;
+    let private_key = fixed(field(line, "HOST_PRIV_KEY")?)?;
+    let certificate = field(line, "HOST_CERT")?;
+    let certificate =
+        parse_hex_bytes(certificate).or_else(|| parse_hex_bytes(&in_one_piece(certificate)?))?;
     let revoked_at_mkb = parse_digits_after(line, "Revoked in MKBv");
     (certificate.len() >= min_cert).then_some((private_key, certificate, revoked_at_mkb))
 }
@@ -242,11 +267,7 @@ pub(crate) fn is_parseable_entry_line(line: &str) -> bool {
     let mut keys = GlobalKeys::default();
     match dispatch_line(line, &mut keys, &mut ParseStats::default()) {
         Some(row) => disc_row_hash(row).is_some(),
-        None => {
-            !keys.device_keys.is_empty()
-                || !keys.processing_keys.is_empty()
-                || !keys.host_certs.is_empty()
-        }
+        None => !keys.is_empty(),
     }
 }
 
@@ -260,6 +281,56 @@ pub(crate) struct GlobalKeys {
     // An `HC` row was rejected after the last one that loaded: a following `HC2` row
     // belongs to the rejected one.
     hc_broken: bool,
+}
+
+impl GlobalKeys {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.device_keys.is_empty() && self.processing_keys.is_empty() && self.host_certs.is_empty()
+    }
+}
+
+enum GlobalRow {
+    DeviceKey,
+    ProcessingKey,
+    HostCert2,
+    HostCert,
+}
+
+// The kind of a `| DK`, `| PK`, `| HC2` or `| HC` row.
+fn global_row(line: &str) -> Option<GlobalRow> {
+    let tag = line.strip_prefix('|')?.trim_start();
+    let kinds = [
+        ("DK", GlobalRow::DeviceKey),
+        ("PK", GlobalRow::ProcessingKey),
+        ("HC2", GlobalRow::HostCert2),
+        ("HC", GlobalRow::HostCert),
+    ];
+    let is = |name: &str| {
+        tag.get(..name.len())
+            .is_some_and(|t| t.eq_ignore_ascii_case(name))
+    };
+    kinds
+        .into_iter()
+        .find_map(|(name, row)| is(name).then_some(row))
+}
+
+/// Whether the row of `line` goes on in the next line: a backslash is its last character. A
+/// comment ends with its line.
+pub(crate) fn goes_on(line: &str) -> bool {
+    line.ends_with('\\') && !line.trim_start().starts_with([';', '#'])
+}
+
+/// Adds the line `next` to `row`, which [`goes_on`]. `false` when `next` is a row by itself: a
+/// backslash at the end of a title must not cost the disc after it.
+pub(crate) fn join(row: &mut String, next: &str) -> bool {
+    let line = next.trim();
+    if global_row(line).is_some() || disc_row_hash(line).is_some() {
+        return false;
+    }
+    row.pop();
+    row.push(' ');
+    row.push_str(next);
+    true
 }
 
 /// One keydb line, as `str::lines` yields it (a leading BOM already stripped):
@@ -277,9 +348,10 @@ pub(crate) fn dispatch_line<'a>(
         return None;
     }
 
+    let row = global_row(line);
     // Positioned rows -> `device_keys` (tree walk); orphan rows (no position fields) ->
     // `processing_keys` (brute walker). Per AACS a "PK" IS a DK at terminal position.
-    if line.starts_with("| DK") {
+    if let Some(GlobalRow::DeviceKey) = row {
         if let Some(dk) = parse_device_key(line) {
             keys.device_keys.push(dk);
         } else if let Some(key) = parse_orphan_dk(line) {
@@ -290,7 +362,7 @@ pub(crate) fn dispatch_line<'a>(
         return None;
     }
 
-    if line.starts_with("| PK") {
+    if let Some(GlobalRow::ProcessingKey) = row {
         match parse_processing_key(line) {
             Some(pk) => keys.processing_keys.push(pk),
             None => stats.pk_rejected += 1,
@@ -301,7 +373,7 @@ pub(crate) fn dispatch_line<'a>(
     // Host Certificate (AACS 2.0). Augments the preceding HC (AACS 1.0) row. With no HC
     // row of its own (first in the file, after another HC2 row or a rejected HC row) it
     // is carried on a HostCert with an empty v1 cert, never written over another's.
-    if line.starts_with("| HC2") {
+    if let Some(GlobalRow::HostCert2) = row {
         let Some((private_key, certificate, revoked_at_mkb)) = parse_host_cert(line, 132) else {
             stats.hc2_rejected += 1;
             return None;
@@ -330,7 +402,7 @@ pub(crate) fn dispatch_line<'a>(
     }
 
     // Host Certificate (AACS 1.0), 92 bytes.
-    if line.starts_with("| HC") {
+    if let Some(GlobalRow::HostCert) = row {
         let parsed = parse_host_cert(line, 92);
         keys.hc_broken = parsed.is_none();
         match parsed {
@@ -350,7 +422,7 @@ pub(crate) fn dispatch_line<'a>(
         return None;
     }
 
-    // Gate on the `0x` PREFIX alone, not the ` = ` a disc row also needs: the caller COUNTS a
+    // Gate on the `0x` PREFIX alone, not the `=` a disc row also needs: the caller COUNTS a
     // malformed `0x…` row as rejected, never silently dropping it.
     (line.starts_with("0x") || line.starts_with("0X")).then_some(line)
 }
@@ -361,11 +433,185 @@ enum DiscField {
     Vid([u8; 16]),
     Vuk([u8; 16]),
     UnitKey(u32, [u8; 16]),
+    TitleKey(u32, [u8; 16]),
 }
 
-// Hands `found` each value that parses in `rest` (a disc row after its ` = `) and returns
-// how many did not. Allocation-free: the keydb index runs it on every row.
-fn scan_disc_fields(rest: &str, mut found: impl FnMut(DiscField)) -> usize {
+// Hands `found` each value in `rest` (a disc row after its `=`), and returns whether that was all
+// of it: `| TAG | value` with one blank around each `|`, and no value that does not parse.
+// Nearly every row is so. Allocation-free: the keydb index runs it on every row.
+fn scan_plain(rest: &str, mut found: impl FnMut(DiscField)) -> bool {
+    // The first part is ALWAYS the title, never a tag.
+    let Some((title, mut fields)) = rest.split_once('|') else {
+        return true;
+    };
+    if !title.ends_with(' ') {
+        return false;
+    }
+    let (mut tag, mut after_unit_keys) = (b' ', false);
+    loop {
+        let (part, more) = match fields.split_once('|') {
+            Some((part, more)) => (part.strip_suffix(' '), Some(more)),
+            None => (Some(fields), None),
+        };
+        let Some(part) = part.and_then(|part| part.strip_prefix(' ')) else {
+            return false;
+        };
+        let part = part.trim();
+        if tag != b' ' {
+            let value = uncommented(part);
+            if tag == b'U' {
+                // Unit keys: "1-0xKEY 2-0xKEY".
+                for pair in value.split(' ').filter(|pair| !pair.is_empty()) {
+                    let Some((number, key)) = numbered_key(pair) else {
+                        return false;
+                    };
+                    found(DiscField::UnitKey(number, key));
+                }
+            } else if !value.is_empty() {
+                let Some(key) = parse_hex_fixed(value) else {
+                    return false;
+                };
+                found(match tag {
+                    b'M' => DiscField::MediaKey(key),
+                    b'I' => DiscField::Vid(key),
+                    _ => DiscField::Vuk(key),
+                });
+            }
+            (tag, after_unit_keys) = (b' ', tag == b'U');
+        } else {
+            match part.as_bytes() {
+                [letter @ (b'M' | b'I' | b'V' | b'U')] => tag = *letter,
+                [b'm' | b'i' | b'v' | b'u' | b'T' | b't'] => return false,
+                [_] => {}
+                // More unit keys, in a field of their own.
+                _ if after_unit_keys => return false,
+                _ => {}
+            }
+            after_unit_keys = false;
+        }
+        let Some(more) = more else {
+            return true;
+        };
+        fields = more;
+    }
+}
+
+// `1-0xKEY`
+fn numbered_key(pair: &str) -> Option<NumberedUnitKey> {
+    let (number, key) = pair.split_once('-')?;
+    Some((number.parse().ok()?, parse_hex_fixed(key)?))
+}
+
+// As `scan_plain`, for a row in any form, and returns how many values do not parse.
+fn scan_free(rest: &str, mut found: impl FnMut(DiscField)) -> usize {
+    let fields = rest.split_once('|').map_or("", |(_, fields)| fields);
+    let (mut tag, mut value_due, mut damaged) = (b' ', false, 0);
+    for part in uncommented(fields).split('|').map(str::trim) {
+        if !value_due
+            && let [letter] = part.as_bytes()
+            && letter.is_ascii_alphabetic()
+        {
+            tag = letter.to_ascii_uppercase();
+            value_due = matches!(tag, b'M' | b'I' | b'V' | b'U' | b'T');
+            continue;
+        }
+        let first = std::mem::take(&mut value_due);
+        match tag {
+            b'U' => damaged += numbered_keys(part, |n, k| found(DiscField::UnitKey(n, k))),
+            b'T' => damaged += numbered_keys(part, |n, k| found(DiscField::TitleKey(n, k))),
+            b'M' | b'I' | b'V' if first && !part.is_empty() => match fixed(part) {
+                Some(key) => found(match tag {
+                    b'M' => DiscField::MediaKey(key),
+                    b'I' => DiscField::Vid(key),
+                    _ => DiscField::Vuk(key),
+                }),
+                None => damaged += 1,
+            },
+            _ => {}
+        }
+    }
+    damaged
+}
+
+// The keys of `1-0xKEY 2 - 0xHALF 0xHALF`, and how many do not parse.
+fn numbered_keys(value: &str, mut found: impl FnMut(u32, [u8; 16])) -> usize {
+    let mut damaged = 0;
+    let mut parts = value.split('-').peekable();
+    let mut number = parts.next().unwrap_or_default().trim();
+    if parts.peek().is_none() {
+        return usize::from(!number.is_empty());
+    }
+    while let Some(part) = parts.next() {
+        let part = part.trim();
+        // The number of the next key stands before its `-`.
+        let (digits, next) = match parts.peek() {
+            Some(_) => part.rsplit_once(char::is_whitespace).unwrap_or((part, "")),
+            None => (part, ""),
+        };
+        match (number.parse(), fixed(digits)) {
+            (Ok(number), Some(key)) => found(number, key),
+            _ => damaged += 1,
+        }
+        number = next;
+    }
+    damaged
+}
+
+impl DiscEntry {
+    fn add(&mut self, field: DiscField) {
+        match field {
+            DiscField::MediaKey(k) => self.media_key = Some(k),
+            DiscField::Vid(k) => self.vid = Some(k),
+            DiscField::Vuk(k) => self.vuk = Some(k),
+            DiscField::UnitKey(n, k) => self.unit_keys.push((n, k)),
+            DiscField::TitleKey(n, k) => self.title_keys.push((n, k)),
+        }
+    }
+
+    fn has_key(&self) -> bool {
+        self.media_key.or(self.vid).or(self.vuk).is_some()
+            || !self.unit_keys.is_empty()
+            || !self.title_keys.is_empty()
+    }
+}
+
+// The keys of a disc row in any form, from what follows its `=`. What the spaced form gives
+// counts, and the free one adds to it, so a title with a `|` in it takes nothing away.
+fn scan_any(rest: &str) -> AnyRow {
+    let (mut keys, mut free) = (DiscEntry::default(), DiscEntry::default());
+    let damaged = scan_spaced(rest, |field| keys.add(field));
+    let free_damaged = scan_free(rest, |field| free.add(field));
+    let spaced = damaged > 0 || keys.has_key();
+    keys.media_key = keys.media_key.or(free.media_key);
+    keys.vid = keys.vid.or(free.vid);
+    keys.vuk = keys.vuk.or(free.vuk);
+    let known: HashSet<_> = keys.unit_keys.iter().copied().collect();
+    let more = free
+        .unit_keys
+        .into_iter()
+        .filter(|key| !known.contains(key));
+    keys.unit_keys.extend(more);
+    keys.title_keys = free.title_keys;
+    AnyRow {
+        title_ends_at_bar: !spaced && (keys.has_key() || free_damaged > 0),
+        damaged: if spaced {
+            damaged.min(free_damaged)
+        } else {
+            free_damaged
+        },
+        keys,
+    }
+}
+
+struct AnyRow {
+    keys: DiscEntry,
+    damaged: usize,
+    // At the first `|`, whatever is around it; else at the first ` | `.
+    title_ends_at_bar: bool,
+}
+
+// The values of ` | TAG | value` fields in `rest` into `found`, and how many do not parse.
+fn scan_spaced(rest: &str, mut found: impl FnMut(DiscField)) -> usize {
     let mut damaged = 0;
     // The first chunk is ALWAYS the title; skipping it stops a title matching a field
     // tag ("M"/"I"/"V"/"U") from being eaten as one and shadowing the real field.
@@ -385,10 +631,7 @@ fn scan_disc_fields(rest: &str, mut found: impl FnMut(DiscField)) -> usize {
                 if pair.is_empty() || pair == "|" {
                     continue;
                 }
-                let parsed = pair
-                    .split_once('-')
-                    .and_then(|(n, k)| Some((n.parse::<u32>().ok()?, parse_hex_fixed(k)?)));
-                match parsed {
+                match numbered_key(pair) {
                     Some((n, k)) => found(DiscField::UnitKey(n, k)),
                     None => damaged += 1,
                 }
@@ -409,16 +652,16 @@ fn scan_disc_fields(rest: &str, mut found: impl FnMut(DiscField)) -> usize {
 
 /// Whether an accepted disc row holds a key value that does not parse.
 pub(crate) fn disc_row_damaged(line: &str) -> bool {
-    line.split_once(" = ")
-        .is_some_and(|(_, rest)| scan_disc_fields(rest, |_| {}) > 0)
+    line.split_once('=')
+        .is_some_and(|(_, rest)| !scan_plain(rest, |_| {}) && scan_any(rest).damaged > 0)
 }
 
 /// The trimmed `0x…` hash field of a disc row, exactly when
-/// [`KeyDb::parse_disc_entry`] accepts the row (its only failure modes are a
-/// missing ` = ` and a bad hash). Allocation-free. The hash keeps its original
-/// case; the stored form is its ASCII lowercase.
+/// [`KeyDb::parse_disc_entry`] accepts the row: a hash, ` = ` and anything, or a `=` with other
+/// blanks around it and a key. The hash keeps its original case; the stored form is its ASCII
+/// lowercase.
 pub(crate) fn disc_row_hash(line: &str) -> Option<&str> {
-    let (hash_part, _) = line.split_once(" = ")?;
+    let (hash_part, rest) = line.split_once('=')?;
     // The hash must be `0x` + hex digits and nothing else. Anything looser
     // (whitespace, a stray `=`) would load here but re-parse under a
     // different hash after `to_keydb_cfg`, colliding with another row.
@@ -426,7 +669,11 @@ pub(crate) fn disc_row_hash(line: &str) -> Option<&str> {
     let digits = hash
         .strip_prefix("0x")
         .or_else(|| hash.strip_prefix("0X"))?;
-    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+    let spaced = hash_part.ends_with(' ') && rest.starts_with(' ');
+    (!digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_hexdigit())
+        && (spaced || scan_any(rest).keys.has_key()))
+    .then_some(hash)
 }
 
 /// A disc hash as a caller may write it (any case, padded, with or without `0x`), in the form
@@ -459,7 +706,7 @@ pub(crate) fn over_cap_error(path: &Path) -> io::Error {
     )
 }
 
-/// The not-UTF-8 load error (the same text from every loader).
+/// The load error of a file that is not UTF-8 and has no row (the same text from every loader).
 pub(crate) fn not_utf8_error(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -510,15 +757,23 @@ impl KeyDb {
         let data = data.strip_prefix('\u{feff}').unwrap_or(data);
 
         // No entry cap — a keydb must hold every row.
-        for line in data.lines() {
-            let Some(line) = dispatch_line(line, &mut keys, &mut stats) else {
+        let mut lines = data.lines().peekable();
+        while let Some(line) = lines.next() {
+            let mut row = Cow::Borrowed(line);
+            while goes_on(&row)
+                && let Some(next) = lines.peek()
+                && join(row.to_mut(), next)
+            {
+                lines.next();
+            }
+            let Some(line) = dispatch_line(&row, &mut keys, &mut stats) else {
                 continue;
             };
-            let Some(entry) = Self::parse_disc_entry(line) else {
+            let Some((entry, damaged)) = Self::disc_entry_counted(line) else {
                 stats.disc_rejected += 1;
                 continue;
             };
-            stats.disc_damaged += usize::from(disc_row_damaged(line));
+            stats.disc_damaged += usize::from(damaged > 0);
             // The map key IS the entry's own `disc_hash` allocation, not a second copy.
             let replaced = disc_entries.insert(entry.disc_hash.clone(), entry);
             stats.disc_duplicate += usize::from(replaced.is_some());
@@ -535,12 +790,10 @@ impl KeyDb {
 
     /// Load a KEYDB.cfg from disk.
     ///
-    /// A read failure (missing/unreadable file, non-UTF-8 content) surfaces
-    /// as an [`std::io::Error`] (the cap-exceeded case as
-    /// [`std::io::ErrorKind::InvalidData`]). Note that [`Self::parse`] itself
-    /// is lenient: a syntactically valid but key-less file parses to an empty
-    /// [`KeyDb`] rather than an error — callers needing a non-empty db must
-    /// check the parsed contents.
+    /// A read failure (missing or unreadable file) surfaces as an [`std::io::Error`]; a file over
+    /// the cap, or one that is not UTF-8 and has no row, as [`std::io::ErrorKind::InvalidData`].
+    /// A title or comment in another encoding loads with `U+FFFD` in it. A valid file
+    /// without keys gives an empty [`KeyDb`], not an error.
     pub fn load(path: &Path) -> io::Result<Self> {
         let (db, stats) = Self::load_counted(File::open(path)?, path)?;
         stats.log();
@@ -556,8 +809,25 @@ impl KeyDb {
         if buf.len() as u64 > MAX_KEYDB_BYTES {
             return Err(over_cap_error(path));
         }
-        let data = String::from_utf8(buf).map_err(|_| not_utf8_error(path))?;
+        let data = match String::from_utf8(buf) {
+            Ok(data) => data,
+            Err(e) => {
+                let (db, stats) = Self::parse_counted(&String::from_utf8_lossy(e.as_bytes()));
+                return if db.is_empty() {
+                    Err(not_utf8_error(path))
+                } else {
+                    Ok((db, stats))
+                };
+            }
+        };
         Ok(Self::parse_counted(&data))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.disc_entries.is_empty()
+            && self.device_keys.is_empty()
+            && self.processing_keys.is_empty()
+            && self.host_certs.is_empty()
     }
 
     /// Look up a disc by its hash, in any case, with or without the `0x`.
@@ -569,7 +839,8 @@ impl KeyDb {
     /// keydb wire format lives in ONE place (parse + emit together). Emits, in a
     /// deterministic order: host certs, device keys, processing keys, then one
     /// line per disc entry (sorted by hash). `parse(to_keydb_cfg(kd))` reproduces
-    /// every field. Used by the key-import tool to export a complete keydb.cfg (keys + host certs + VIDs).
+    /// every field but [`DiscEntry::title_keys`]. Used by the key-import tool to export a complete
+    /// keydb.cfg (keys + host certs + VIDs).
     pub fn to_keydb_cfg(&self) -> String {
         let mut out = String::new();
         // Writing to a `String` cannot fail.
@@ -665,36 +936,53 @@ impl KeyDb {
 
     // 0x<hash> = <title> | D | <date> | M | 0x<mk> | I | 0x<id> | V | 0x<vuk> | U | <unit_keys> ; <comment>
     pub(crate) fn parse_disc_entry(line: &str) -> Option<DiscEntry> {
-        let (_, rest) = line.split_once(" = ")?;
-        // `disc_row_hash` is the whole accept/reject decision: the rest cannot fail.
-        let disc_hash: Arc<str> = Arc::from(disc_row_hash(line)?.to_ascii_lowercase());
+        Self::disc_entry_counted(line).map(|(entry, _)| entry)
+    }
 
-        // Title kept VERBATIM (trimmed), a faithful copy for exact round-trip. The `;`
-        // comment follows the last key field; only a title-only row carries it in the
-        // title's own chunk, so a `;` in any other title belongs to the title.
-        let (title, comment) = match rest.split_once(" | ") {
-            Some((title, fields)) => (title, fields.split_once(';').map_or("", |(_, c)| c)),
-            None => rest.split_once(';').unwrap_or((rest, "")),
-        };
+    // The same, and how many of its values do not parse.
+    fn disc_entry_counted(line: &str) -> Option<(DiscEntry, usize)> {
+        let (_, rest) = line.split_once('=')?;
+        // `disc_row_hash` is the whole accept/reject decision: the rest cannot fail.
         let mut entry = DiscEntry {
-            disc_hash,
-            title: title.trim().to_string(),
+            disc_hash: Arc::from(disc_row_hash(line)?.to_ascii_lowercase()),
+            title: String::new(),
             media_key: None,
             vid: None,
             vuk: None,
             unit_keys: Vec::new(),
-            // e.g. "; MKBv76/BEE/FindVUK 1.74 - VolumeSize: 81309007872 (UHD)"
-            mkb_version: parse_digits_after(comment, "MKBv"),
-            volume_size: parse_digits_after(comment, "VolumeSize:"),
-            is_uhd: comment.contains("(UHD)"),
+            title_keys: Vec::new(),
+            mkb_version: None,
+            volume_size: None,
+            is_uhd: false,
         };
-        scan_disc_fields(rest, |field| match field {
-            DiscField::MediaKey(k) => entry.media_key = Some(k),
-            DiscField::Vid(k) => entry.vid = Some(k),
-            DiscField::Vuk(k) => entry.vuk = Some(k),
-            DiscField::UnitKey(n, k) => entry.unit_keys.push((n, k)),
-        });
-        Some(entry)
+        let (mut damaged, mut title_ends_at_bar) = (0, true);
+        if !scan_plain(rest, |field| entry.add(field)) {
+            let row = scan_any(rest);
+            (damaged, title_ends_at_bar) = (row.damaged, row.title_ends_at_bar);
+            entry = DiscEntry {
+                disc_hash: entry.disc_hash,
+                ..row.keys
+            };
+        }
+
+        // Title kept VERBATIM (trimmed), a faithful copy for exact round-trip. The `;`
+        // comment follows the last key field; only a title-only row carries it in the
+        // title's own chunk, so a `;` in any other title belongs to the title.
+        let fields = if title_ends_at_bar {
+            rest.split_once('|')
+        } else {
+            rest.split_once(" | ")
+        };
+        let (title, comment) = match fields {
+            Some((title, fields)) => (title, fields.split_once(';').map_or("", |(_, c)| c)),
+            None => rest.split_once(';').unwrap_or((rest, "")),
+        };
+        entry.title = title.trim().to_string();
+        // e.g. "; MKBv76/BEE/FindVUK 1.74 - VolumeSize: 81309007872 (UHD)"
+        entry.mkb_version = parse_digits_after(comment, "MKBv");
+        entry.volume_size = parse_digits_after(comment, "VolumeSize:");
+        entry.is_uhd = comment.contains("(UHD)");
+        Some((entry, damaged))
     }
 }
 

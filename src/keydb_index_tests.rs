@@ -1,5 +1,7 @@
 use super::*;
-use crate::test_fixtures::{cert_fields, dk_fields, entry_fields, hx, scratch};
+use crate::test_fixtures::{
+    cert_fields, dk_fields, entry_fields, hx, key, one_row_in_many_forms, scratch,
+};
 use std::path::PathBuf;
 
 fn scratch_file(tag: &str, bytes: &[u8]) -> PathBuf {
@@ -176,6 +178,28 @@ fn non_40_digit_hashes_and_malformed_rows_match_the_parser() {
 }
 
 #[test]
+fn rows_in_other_forms_and_over_lines_match_the_parser() {
+    let k = key(9);
+    for (n, row) in one_row_in_many_forms().iter().enumerate() {
+        let text = format!("{row}\n{} = Next | V | {k}\n{row}", h40(0x61));
+        assert_parity(&format!("form-{n}"), &text, &[]);
+    }
+    for (n, text) in [
+        format!(
+            "{} = A\\\n0xbb = B\\\n| PK | \\\r\n {k}\n0xcc = C\\",
+            h40(0x62)
+        ),
+        format!("\u{feff}0xaa = \\\n\\\nA | V | \\\n{k}\n; note \\\n0xbb = B"),
+        format!("0xaa = A | V | {k} \\\n\n\n0xbb = B \\\n; note \\\n"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_parity(&format!("lines-{n}"), text, &[]);
+    }
+}
+
+#[test]
 fn an_empty_or_comment_only_keydb_matches_the_parser() {
     assert_parity("empty", "", &["0xaabb"]);
     assert_parity("comments", "; nothing\n# here\n\n", &["0xaabb"]);
@@ -245,7 +269,7 @@ fn a_row_that_moved_is_reported_stale() {
         Lookup::Missing
     ));
 
-    // A row whose bytes are no longer UTF-8 is stale too.
+    // A row whose hash is no longer one is stale too.
     let mut bad = a.clone().into_bytes();
     bad[0] = 0xff;
     let pc = scratch_file("stale-utf8", &bad);
@@ -268,14 +292,34 @@ fn assert_same_error(path: &Path) {
     assert_eq!(got.to_string(), want.to_string());
 }
 
+// A title or comment in another encoding costs no key. A file without one row is no keydb.
 #[test]
-fn a_non_utf8_keydb_gives_the_loaders_error() {
-    assert_same_error(&scratch_file(
-        "utf8-mid",
-        b"0xaabb = T\n\xff\xfe\n0xccdd = T\n",
-    ));
-    assert_same_error(&scratch_file("utf8-last", b"0xaabb = T\n0xccdd = T \xc3"));
-    assert_same_error(&scratch_file("utf8-first", b"\xff"));
+fn a_non_utf8_keydb_loads_its_rows_as_the_loader_does() {
+    for (tag, text) in [
+        (
+            "utf8-title",
+            &b"0xaabb = Am\xe9lie\n\xff\xfe\n0xccdd = T \\\n\xe9 \xc3"[..],
+        ),
+        ("utf8-first", b"\xff\n0xaabb = T"),
+    ] {
+        let path = scratch_file(tag, text);
+        let file = File::open(&path).unwrap();
+        let index = KeydbIndex::build(&file, &path).expect("index builds");
+        let (db, stats) = KeyDb::load_counted(File::open(&path).unwrap(), &path).unwrap();
+        assert_eq!(index.entries(), db.disc_entries.len());
+        assert_eq!(index.stats, stats);
+        assert!(!db.disc_entries.is_empty());
+        for (hash, want) in &db.disc_entries {
+            let Lookup::Found(got) = index.find(&file, hash).unwrap() else {
+                panic!("{tag}: {hash} is in the file");
+            };
+            assert_eq!(entry_fields(&got), entry_fields(want));
+        }
+    }
+    let title = KeyDb::load(&scratch_file("utf8-load", b"0xaabb = Am\xe9lie\n")).unwrap();
+    assert_eq!(title.disc_entries["0xaabb"].title, "Am\u{fffd}lie");
+    assert_same_error(&scratch_file("utf8-none", b"; Am\xe9lie\n\xff"));
+    assert_same_error(&scratch_file("utf8-only", b"\xff"));
 }
 
 // Over the cap wins over bad UTF-8, as in the loader; exactly at the cap is accepted.

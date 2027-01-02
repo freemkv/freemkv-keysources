@@ -67,10 +67,10 @@ pub trait ResolveCtx {
     }
 }
 
-/// Why a source that knows the disc did not derive every key.
+/// Why a source did not derive every key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Miss {
-    /// It has a Media Key, and the Volume ID is not known.
+    /// It has a Media Key, and the Volume ID is not known. Also for a disc that it does not know.
     NoVid,
     /// It has nothing to derive a key from.
     NoDerivableKey,
@@ -95,7 +95,8 @@ pub struct MatchedEntry {
 #[derive(Debug, Clone, Default)]
 pub struct UnitKeyResolution {
     pub keys: Vec<UnitKey>,
-    /// The source knows the disc, with or without a key for it.
+    /// The source knows the disc, with or without a key for it. Keys can be there without: a
+    /// keydb's processing and device keys are for any disc.
     pub matched: bool,
     /// Why keys are missing. [`Miss::NoVid`] can stand beside keys: the Volume ID would give more.
     pub miss: Option<Miss>,

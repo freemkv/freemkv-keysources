@@ -64,11 +64,48 @@ pub(crate) fn hc_row(tag: &str, b: u8, note: &str) -> String {
     format!("| {tag} | HOST_PRIV_KEY 0x{private} | HOST_CERT 0x{cert}{note}\n")
 }
 
+/// One disc row (`0xaa`, title `Film`) in the plain form first, then in others that say the same.
+pub(crate) fn one_row_in_many_forms() -> Vec<String> {
+    let plain = format!(
+        "0xaa = Film | D | 2020-01-01 | M | {} | I | {} | V | {} | U | 1-{} 2-{} ; MKBv76 (UHD)",
+        key(0x11),
+        key(0x22),
+        key(0x33),
+        key(0x44),
+        key(0x55)
+    );
+    let halves = |joint: &str| {
+        (1..=5).fold(plain.clone(), |row, n| {
+            let half = hx(n * 0x11, 8);
+            row.replace(&key(n * 0x11), &format!("0x{half}{joint}{half}"))
+        })
+    };
+    let tags = plain
+        .replace(" | M | ", " | m | ")
+        .replace(" | I | ", " | i | ");
+    vec![
+        plain.clone(),
+        tags.replace(" | V | ", " | v | ")
+            .replace(" | U | ", " | u | "),
+        plain.replace(" | ", "|").replace(" = ", "="),
+        plain.replace(" | ", "\t|\t").replace(" = ", "\t=\t"),
+        plain.replace(" | ", "  |  "),
+        halves(" "),
+        halves(" 0x"),
+        plain.replace("1-", "1 - ").replace(" 2-", " 2 - "),
+        plain.replace(" 2-", " | 2-"),
+        plain.replace(" ;", " | ;"),
+        plain.replace(" | ", " | \\\n"),
+        plain.replace(" | ", "\\\r\n  | "),
+        halves(" \\\n"),
+    ]
+}
+
 type EntryFields = (
     String,
     String,
     [Option<[u8; 16]>; 3],
-    Vec<(u32, [u8; 16])>,
+    [Vec<(u32, [u8; 16])>; 2],
     Option<u32>,
     Option<u64>,
     bool,
@@ -79,7 +116,7 @@ pub(crate) fn entry_fields(e: &DiscEntry) -> EntryFields {
         e.disc_hash.to_string(),
         e.title.clone(),
         [e.media_key, e.vid, e.vuk],
-        e.unit_keys.clone(),
+        [e.unit_keys.clone(), e.title_keys.clone()],
         e.mkb_version,
         e.volume_size,
         e.is_uhd,
