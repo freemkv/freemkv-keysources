@@ -12,10 +12,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use freemkv_keysources::{
-    DiscInputs, KeySource, KeydbSource, MultiSource, OnlineSource, UnitKey, default_keydb_path,
+    KeySource, KeydbSource, MultiSource, OnlineSource, UnitKey, default_keydb_path,
     existing_keydb_path, keydb_search_paths, validate_keyserver_url,
 };
-use libfreemkv::keysource::{DiscInputsCtx, ResolveCtx};
+use libfreemkv::keysource::ResolveCtx;
 
 // ── fixture helpers ─────────────────────────────────────────────────────────
 
@@ -52,23 +52,37 @@ impl Drop for Scratch {
     }
 }
 
-/// Bare `DiscInputs` keyed only by disc hash — the lookup key a keydb uses.
-fn inputs(hash: &str) -> DiscInputs {
-    DiscInputs {
-        disc_hash: hash.into(),
-        volume_id: [0u8; 16],
-        version: libfreemkv::aacs::mkb::AACS_MAJOR_UHD,
-        mkb: Vec::<u8>::new().into(),
-        unit_key_ro: Vec::<u8>::new().into(),
-        samples: Vec::new(),
-        volume_label: None,
+/// A disc known only by its hash, the lookup key a keydb uses.
+struct ByHash(String);
+
+impl ResolveCtx for ByHash {
+    fn disc_hash(&self) -> &str {
+        &self.0
+    }
+    fn title(&self) -> Option<&str> {
+        None
+    }
+    fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
+        None
+    }
+    fn mkb(&self) -> Result<&[u8], libfreemkv::Error> {
+        Ok(&[])
+    }
+    fn enc_title_keys(&self) -> Result<&[[u8; 16]], libfreemkv::Error> {
+        Ok(&[])
+    }
+    fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, libfreemkv::Error> {
+        Ok(Vec::new())
     }
 }
 
-/// Resolve a source through the public trait over a `DiscInputsCtx`.
-fn resolve(src: &dyn KeySource, inp: &DiscInputs) -> Vec<UnitKey> {
-    let ctx = DiscInputsCtx::new(inp);
-    src.get_unit_keys(&ctx)
+fn inputs(hash: &str) -> ByHash {
+    ByHash(hash.into())
+}
+
+/// Resolve a source through the public trait over a [`ByHash`].
+fn resolve(src: &dyn KeySource, ctx: &ByHash) -> Vec<UnitKey> {
+    src.get_unit_keys(ctx)
         .expect("get_unit_keys must not error for these fixtures")
 }
 
@@ -78,7 +92,7 @@ const DISC_HASH: &str = "0xaabbccddaabbccddaabbccddaabbccddaabbccdd";
 
 /// A `keydb.cfg` with one per-disc entry carrying a **terminal** unit key (the
 /// `U` token) plus a universal DK pool. The terminal UK path needs no on-disc
-/// crypto inputs, so it round-trips through a bare `DiscInputs`.
+/// crypto inputs, so it round-trips through a bare hash.
 fn keydb_with_unit_key() -> String {
     format!(
         "; fixture keydb\n\
@@ -124,8 +138,7 @@ fn keydb_source_missing_file_is_silent_ok_empty() {
     // A missing keydb is not an error — it simply offers no keys, so a later
     // source in the chain can still supply them.
     let src = KeydbSource::new("/nonexistent/path/keydb.cfg");
-    let inp = inputs(DISC_HASH);
-    let ctx = DiscInputsCtx::new(&inp);
+    let ctx = inputs(DISC_HASH);
     assert!(
         src.get_unit_keys(&ctx)
             .expect("missing keydb is Ok, not Err")
@@ -221,9 +234,9 @@ fn online_source_unconfigured_is_silent_no_op() {
 
 #[test]
 fn online_source_metadata() {
-    let src = OnlineSource::new("https://example.test/keys", "tok");
+    let src = OnlineSource::new("https://example.test/keys", "");
     assert_eq!(src.label(), "online");
-    // Not a `/decode` URL, so no host certificate is asked for: empty, no network touched.
+    // Without a token no host certificate is asked for: empty, no network touched.
     assert!(KeySource::host_certs(&src, None).is_empty());
 }
 
@@ -406,7 +419,7 @@ fn multi_source_reports_a_source_failure_instead_of_a_clean_no_key() {
         Box::new(ScriptedSource::new("empty", vec![])),
     ]);
     let err = multi
-        .get_unit_keys(&DiscInputsCtx::new(&inputs("x")))
+        .get_unit_keys(&inputs("x"))
         .expect_err("a failed source must not collapse into a clean no-key");
     assert_eq!(
         err.code(),
@@ -431,7 +444,7 @@ fn multi_source_fmts_indexes_also_preserve_a_source_failure() {
     })]);
     assert_eq!(
         multi
-            .get_fmts_indexes(&DiscInputsCtx::new(&inputs("x")))
+            .get_fmts_indexes(&inputs("x"))
             .expect_err("the forensic path must preserve the failure too")
             .code(),
         libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
@@ -474,7 +487,7 @@ fn multi_source_reports_the_first_failure_not_the_last() {
     ]);
     assert_eq!(
         multi
-            .get_unit_keys(&DiscInputsCtx::new(&inputs("x")))
+            .get_unit_keys(&inputs("x"))
             .expect_err("both sources failed")
             .code(),
         libfreemkv::error::E_KEY_SERVICE_UNAUTHORIZED,
@@ -493,7 +506,7 @@ fn multi_source_all_sources_answering_empty_is_still_a_clean_no_key() {
     ]);
     assert!(
         multi
-            .get_unit_keys(&DiscInputsCtx::new(&inputs("x")))
+            .get_unit_keys(&inputs("x"))
             .expect("every source answered; this is a genuine miss")
             .is_empty()
     );

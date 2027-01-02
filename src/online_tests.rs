@@ -2,15 +2,50 @@ use super::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::AtomicU64;
 
+// ── The address as entered ─────────────────────────────────────────────
+
+// Settings saved before 1.9.0 hold a `/decode` URL: they work on without a change.
+#[test]
+fn an_address_becomes_the_base_the_paths_are_added_to() {
+    for (entered, base) in [
+        ("https://k.test", "https://k.test"),
+        ("https://k.test/", "https://k.test"),
+        ("https://k.test/decode", "https://k.test"),
+        ("https://k.test/decode/", "https://k.test"),
+        (
+            "HTTPS://k.test:8443/my-keys/decode",
+            "https://k.test:8443/my-keys",
+        ),
+        ("https://k.test/my-keys//", "https://k.test/my-keys"),
+        ("https://decode/decode", "https://decode"),
+        // Not the last part of the path, or no path at all.
+        ("https://decode", "https://decode"),
+        ("https://k.test/decode/v2", "https://k.test/decode/v2"),
+        ("https://k.test/predecode", "https://k.test/predecode"),
+        ("", ""),
+    ] {
+        assert_eq!(OnlineSource::new(entered, "").base_url, base, "{entered}");
+    }
+}
+
+// A path added behind a query or a fragment would never reach the service.
+#[test]
+fn an_address_with_a_query_or_a_fragment_is_refused() {
+    for url in ["https://8.8.8.8/keys?a=b", "https://8.8.8.8/#/decode"] {
+        let refused = check_keyserver_url_static(url).expect_err(url);
+        assert!(refused.message.contains("base address"), "{refused}");
+        assert_eq!(refused.fault, KeyserverUrlFault::Permanent, "{url}");
+    }
+}
+
 // Without both a usable URL and a token nothing is looked up or sent, and the answer is "none".
 #[test]
 fn host_certs_sends_nothing_without_a_usable_url_and_token() {
     for (url, token) in [
         ("", "s3cr3t"),
-        ("https://hc-noconfig.test/decode", ""),
-        ("http://hc-noconfig.test/decode", "s3cr3t"),
-        ("https://hc-noconfig.test/decode", "s3c r3t"),
-        ("https://hc-noconfig.test/keys", "s3cr3t"),
+        ("https://hc-noconfig.test", ""),
+        ("http://hc-noconfig.test", "s3cr3t"),
+        ("https://hc-noconfig.test", "s3c r3t"),
     ] {
         let lookups = Arc::new(AtomicUsize::new(0));
         let count = lookups.clone();
@@ -20,7 +55,7 @@ fn host_certs_sends_nothing_without_a_usable_url_and_token() {
                 count.fetch_add(1, Ordering::SeqCst);
                 Err((GuardFail::Unreachable, String::new()))
             }),
-            post_url: "http://hc-noconfig.test/decode".into(),
+            base_url: "http://hc-noconfig.test".into(),
             idle: T_IDLE,
         });
         assert!(KeySource::host_certs(&src, None).is_empty(), "{url}");
@@ -299,28 +334,15 @@ fn a_failed_lookup_is_a_temporary_rejection() {
 // Callers test their verdict mapping with the hook instead of a real DNS lookup.
 #[test]
 fn the_decode_reachability_hook_plants_what_take_reads() {
-    set_last_decode_reachability(Some(DecodeReachability::Status(422)));
+    set_last_decode_reachability(Some(DecodeReachability::Status(404)));
     assert_eq!(
         take_last_decode_reachability(),
-        Some(DecodeReachability::Status(422))
+        Some(DecodeReachability::Status(404))
     );
     assert_eq!(take_last_decode_reachability(), None);
     set_last_decode_reachability(Some(DecodeReachability::Transport));
     set_last_decode_reachability(None);
     assert_eq!(take_last_decode_reachability(), None);
-}
-
-// ── bearer_header ──────────────────────────────────────────────────────
-
-#[test]
-fn bearer_header_formats_token_and_omits_when_empty() {
-    // A configured token becomes a Bearer credential, sent verbatim.
-    assert_eq!(
-        bearer_header("s3cr3t-token"),
-        Some("Bearer s3cr3t-token".to_string())
-    );
-    // No token → no Authorization header (request goes out unauthenticated).
-    assert_eq!(bearer_header(""), None);
 }
 
 // ── validate_keyserver_url ─────────────────────────────────────────────
@@ -376,37 +398,8 @@ fn resolve_and_guard_rejects_garbage_after_bracketed_ipv6() {
     assert_eq!(addrs[0].port(), 8443);
 }
 
-// ── the reply → verdict mapping (THE defect) ──────────────────────────
-// Driven through `interpret_reply` directly: a stub HTTP server is NOT
-// usable here since `resolve_and_guard` blocks loopback by design.
+// ── What an answer means ───────────────────────────────────────────────
 
-/// A `ResolveCtx` that carries nothing — enough for the reply paths that do
-/// not derive from a VUK.
-struct BareCtx;
-impl ResolveCtx for BareCtx {
-    fn disc_hash(&self) -> &str {
-        "0x422EB"
-    }
-    fn title(&self) -> Option<&str> {
-        None
-    }
-    fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
-        None
-    }
-    fn mkb(&self) -> Result<&[u8], Error> {
-        Ok(&[])
-    }
-    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-        Ok(&[])
-    }
-    fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
-        Ok(Vec::new())
-    }
-}
-
-/// A stub reply. ureq 3 has no `Response::new`; a response is just an
-/// `http::Response` carrying a `ureq::Body`, which is constructible
-/// directly — so these stay honest unit tests with no server involved.
 fn reply(status: u16, body: &str) -> ureq::http::Response<ureq::Body> {
     ureq::http::Response::builder()
         .status(status)
@@ -414,248 +407,82 @@ fn reply(status: u16, body: &str) -> ureq::http::Response<ureq::Body> {
         .expect("stub response")
 }
 
-// THE regression: a 5xx for ~seven hours was reported as "no key" and
-// sent operators hunting a VUK that was never missing. A 5xx must be a
-// source FAILURE, distinguishable from a 200 with no entry.
-#[test]
-fn http_5xx_is_a_source_failure_not_a_missing_key() {
-    for status in [500u16, 502, 503, 504] {
-        let out = interpret_reply(Err(ureq::Error::StatusCode(status)), &BareCtx, 7);
-        assert_eq!(
-            out.expect_err("a 5xx must not look like an answer").code(),
-            libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR,
-            "HTTP {status} must report the service as unavailable"
-        );
-    }
-
-    // The contrast case, through the SAME function: the service answered,
-    // and genuinely holds nothing for this disc.
-    let miss = interpret_reply(Ok(reply(200, "{}")), &BareCtx, 7)
-        .expect("a 200 with no key is an ANSWER, not a failure");
-    assert!(miss.is_empty(), "no key in the body → no keys out");
-
-    // And the two must not be the same outcome — the whole point.
-    let down = interpret_reply(Err(ureq::Error::StatusCode(502)), &BareCtx, 7);
-    assert!(
-        down.is_err(),
-        "502 and 200-with-no-entry must not collapse to the same result"
-    );
+fn answer(kind: KeyKind, status: u16, body: &str) -> Result<Vec<UnitKey>, u16> {
+    interpret_keys(Ok(reply(status, body)), kind).map_err(|e| e.code())
 }
 
-// Each status maps to a DIFFERENT operator action: fix the token
-// (401/403), back off (429), wait (5xx, 408, 425), check the URL (the rest). Definitive
-// misses bypass this mapping.
+// A 5xx was once read as "no key", which sent users looking for a key that was not missing.
 #[test]
-fn http_status_maps_to_the_operator_action() {
-    let cases: &[(u16, u16)] = &[
-        (401, libfreemkv::error::E_KEY_SERVICE_UNAUTHORIZED),
-        (403, libfreemkv::error::E_KEY_SERVICE_UNAUTHORIZED),
-        (429, libfreemkv::error::E_KEY_SERVICE_RATE_LIMITED),
-        (500, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
-        (502, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
-        (503, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
-        (504, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
-        // The two 4xx that ask for the same request again later.
-        (408, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
-        (425, libfreemkv::error::E_KEY_SERVICE_SERVER_ERROR),
-        // Waiting does not help: the URL is wrong, or no key service is behind it.
-        (301, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
-        (308, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
-        (400, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
-        (405, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
-        (410, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
-        (413, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
-        (415, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
-        (499, libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
-    ];
-    for (status, want) in cases {
-        assert_eq!(
-            classify_http_status(*status).code(),
-            *want,
-            "HTTP {status} classified wrongly"
-        );
-        assert_ne!(
-            classify_http_status(*status).code(),
-            libfreemkv::error::E_NO_DISC_KEY,
-            "service failures must not mean \"this disc has no key\""
-        );
+fn a_404_is_a_miss_and_every_other_refusal_a_failure_with_its_own_action() {
+    use libfreemkv::error as c;
+    for kind in [KeyKind::Unit, KeyKind::Segment] {
+        assert_eq!(answer(kind, 404, ""), Ok(Vec::new()));
+        for (status, want) in [
+            (401, c::E_KEY_SERVICE_UNAUTHORIZED),
+            (403, c::E_KEY_SERVICE_UNAUTHORIZED),
+            (429, c::E_KEY_SERVICE_RATE_LIMITED),
+            (408, c::E_KEY_SERVICE_SERVER_ERROR),
+            (425, c::E_KEY_SERVICE_SERVER_ERROR),
+            (500, c::E_KEY_SERVICE_SERVER_ERROR),
+            (502, c::E_KEY_SERVICE_SERVER_ERROR),
+            (599, c::E_KEY_SERVICE_SERVER_ERROR),
+            // No key service answers like this, so the URL is wrong. A redirect is not followed.
+            (204, c::E_KEY_SERVICE_BAD_REPLY),
+            (302, c::E_KEY_SERVICE_BAD_REPLY),
+            (400, c::E_KEY_SERVICE_BAD_REPLY),
+            (405, c::E_KEY_SERVICE_BAD_REPLY),
+            (422, c::E_KEY_SERVICE_BAD_REPLY),
+        ] {
+            assert_eq!(
+                answer(kind, status, r#"{"keys":[]}"#),
+                Err(want),
+                "{status}"
+            );
+        }
     }
 }
 
-// A transport failure is the same verdict as a 5xx. Uses a refused
-// connection to 127.0.0.1:1 for a REAL transport-class error; never
-// reaches `query`, so the SSRF guard is not involved.
+const KEY: &str = "00112233445566778899aabbccddeeff";
+
 #[test]
-fn transport_failure_is_a_source_failure() {
-    let config = Config::builder()
-        .timeout_connect(Some(Duration::from_secs(2)))
-        .build();
-    let sent = ureq::Agent::new_with_config(config)
-        .post("http://127.0.0.1:1/")
-        .send("{}");
-    // Which transport variant a refused connection produces is a
-    // platform detail; what matters (asserted below) is that it failed,
-    // and NOT with a status code — nothing on the other end answered.
-    assert!(
-        !matches!(sent, Ok(_) | Err(ureq::Error::StatusCode(_))),
-        "a refused connection must fail as transport, never as an HTTP status"
+fn unit_keys_keep_the_order_of_the_answer_and_unknown_fields_are_ignored() {
+    let body = format!(
+        r#"{{"v":2,"keys":[{{"key":"{KEY}","index":9}},{{"key":"{}","x":[1]}}]}}"#,
+        "FF".repeat(16)
     );
-    assert_eq!(
-        interpret_reply(sent, &BareCtx, 3)
-            .expect_err("an unreachable service must not look like an answer")
-            .code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
-    );
+    let keys = answer(KeyKind::Unit, 200, &body).expect("two keys");
+    assert_eq!(keys.iter().map(|k| k.idx).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(keys[0].key[..3], [0x00, 0x11, 0x22]);
+    assert_eq!(keys[1].key, [0xff; 16]);
+    assert_eq!(answer(KeyKind::Unit, 200, r#"{"keys":[]}"#), Ok(Vec::new()));
 }
 
-// The decode POST records its reachability so the caller classifies a
-// no-key from the REAL answer, not a second empty probe: an HTTP answer
-// (200/404/422) → `Status(code)`, a transport failure → `Transport`.
+// A caller takes the set for complete, so one unreadable key spoils the whole answer.
 #[test]
-fn interpret_reply_records_the_decode_reachability() {
-    // A 200 with no entry — the service answered; record its status.
-    let _ = interpret_reply(Ok(reply(200, "{}")), &BareCtx, 1);
-    assert_eq!(
-        take_last_decode_reachability(),
-        Some(DecodeReachability::Status(200)),
-        "a 200 answer must record Status(200)"
-    );
-    // take clears the slot — a second take sees nothing.
-    assert_eq!(
-        take_last_decode_reachability(),
-        None,
-        "take must clear the slot"
-    );
-
-    // A definitive 422 ("licensed but unresolved") / 404 is still an ANSWER:
-    // record the status so the caller reads it as reachable (genuine no-key).
-    for status in [422u16, 404] {
-        let keys = interpret_reply(Err(ureq::Error::StatusCode(status)), &BareCtx, 1)
-            .expect("a definitive miss must allow the resolver to try the other FMTS phase");
-        assert!(keys.is_empty());
-        assert_eq!(
-            take_last_decode_reachability(),
-            Some(DecodeReachability::Status(status)),
-            "HTTP {status} must record Status({status}) — a reachable answer"
-        );
-    }
-
-    // A 5xx is an answer too — Status(502); the caller maps 5xx to down.
-    let _ = interpret_reply(Err(ureq::Error::StatusCode(502)), &BareCtx, 1);
-    assert_eq!(
-        take_last_decode_reachability(),
-        Some(DecodeReachability::Status(502)),
-        "a 5xx must record its status, not Transport"
-    );
-
-    // A transport failure (refused connection) records `Transport` — no
-    // HTTP answer, so the caller treats it as a transient outage.
-    let config = Config::builder()
-        .timeout_connect(Some(Duration::from_secs(2)))
-        .build();
-    let sent = ureq::Agent::new_with_config(config)
-        .post("http://127.0.0.1:1/")
-        .send("{}");
-    assert!(
-        !matches!(sent, Ok(_) | Err(ureq::Error::StatusCode(_))),
-        "a refused connection must be a transport error"
-    );
-    let _ = interpret_reply(sent, &BareCtx, 1);
-    assert_eq!(
-        take_last_decode_reachability(),
-        Some(DecodeReachability::Transport),
-        "a transport failure must record Transport, never a Status"
-    );
-}
-
-/// A reply the client cannot read is the service failing mid-answer, not an
-/// answer of "no key".
-#[test]
-fn unparseable_reply_is_a_source_failure() {
-    assert_eq!(
-        interpret_reply(Ok(reply(200, "<html>gateway error</html>")), &BareCtx, 1)
-            .expect_err("non-JSON is not an answer")
-            .code(),
-        libfreemkv::error::E_KEY_SERVICE_BAD_REPLY,
-    );
-    // A malformed element in the UK set rejects the whole reply (a partial
-    // forensic set silently omits an index) — also a service fault.
-    assert_eq!(
-        interpret_reply(
-            Ok(reply(
-                200,
-                r#"{"UK":["000102030405060708090a0b0c0d0e0f","zz"]}"#
-            )),
-            &BareCtx,
-            1
-        )
-        .expect_err("a malformed key in the set is not an answer")
-        .code(),
-        libfreemkv::error::E_KEY_SERVICE_BAD_REPLY,
-    );
-}
-
-/// Regression pin (passes before and after): a service that DOES hold the
-/// key still resolves it, and array order is preserved as the forensic index
-/// order. The Result-returning signature must not have changed the happy path.
-#[test]
-fn service_with_a_key_still_resolves_it_in_order() {
-    let keys = interpret_reply(
-        Ok(reply(
-            200,
-            r#"{"UK":["000102030405060708090a0b0c0d0e0f","0f0e0d0c0b0a09080706050403020100"]}"#,
-        )),
-        &BareCtx,
-        1,
-    )
-    .expect("a 200 carrying keys resolves");
-    assert_eq!(keys.len(), 2);
-    assert_eq!(keys[0].idx, 0);
-    assert_eq!(keys[1].idx, 1);
-    // Full 16 bytes of each key, not just byte 0 — a byte-transposition bug
-    // would pass a first-byte-only check.
-    assert_eq!(
-        keys[0].key,
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    );
-    assert_eq!(
-        keys[1].key,
-        [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
-    );
-}
-
-/// Backward-compatible form: `"UK"` as a bare hex STRING (not an array)
-/// is still the single base Unit Key at index 0.
-#[test]
-fn uk_as_a_bare_string_is_still_accepted() {
-    let keys = interpret_reply(
-        Ok(reply(200, r#"{"UK":"000102030405060708090a0b0c0d0e0f"}"#)),
-        &BareCtx,
-        1,
-    )
-    .expect("a string UK must still resolve");
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].idx, 0);
-    // Full 16-byte key, not just byte 0.
-    assert_eq!(
-        keys[0].key,
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    );
-}
-
-// A UK or VUK that is there but unreadable is the service's fault (E7041), not a miss.
-#[test]
-fn a_present_but_unreadable_key_is_a_bad_reply() {
+fn an_answer_with_anything_unreadable_is_a_fault_and_gives_no_key() {
+    let good = format!(r#"{{"key":"{KEY}"}}"#);
+    let with = |entry: &str| format!(r#"{{"keys":[{good},{entry}]}}"#);
     for body in [
-        r#"{"UK":"not hex"}"#,
-        r#"{"UK":7}"#,
-        r#"{"UK":{"a":1}}"#,
-        r#"{"VUK":"0x1234"}"#,
-        r#"{"VUK":"000102030405060708090a0b0c0d0e0"}"#,
-        r#"{"VUK":["000102030405060708090a0b0c0d0e0f"]}"#,
-        r#"{"UK":[],"VUK":5}"#,
+        "".to_string(),
+        "<html>gateway</html>".to_string(),
+        "[]".to_string(),
+        "{}".to_string(),
+        r#"{"keys":null}"#.to_string(),
+        format!(r#"{{"keys":"{KEY}"}}"#),
+        // The answers of the protocol before version 1.
+        format!(r#"{{"UK":["{KEY}"]}}"#),
+        format!(r#"{{"VUK":"{KEY}"}}"#),
+        with("{}"),
+        with("7"),
+        with(&format!(r#""{KEY}""#)),
+        with(&format!(r#"{{"key":"0x{KEY}"}}"#)),
+        // The right length, with a prefix, a sign or a space in it.
+        with(&format!(r#"{{"key":"0x{}"}}"#, &KEY[2..])),
+        with(&format!(r#"{{"key":"+{}"}}"#, &KEY[1..])),
+        with(&format!(r#"{{"key":" {}"}}"#, &KEY[1..])),
+        with(r#"{"key":"0011"}"#),
     ] {
-        let got = interpret_reply(Ok(reply(200, body)), &BareCtx, 1).map_err(|e| e.code());
+        let got = answer(KeyKind::Unit, 200, &body);
         assert_eq!(
             got,
             Err(libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
@@ -664,103 +491,60 @@ fn a_present_but_unreadable_key_is_a_bad_reply() {
     }
 }
 
-// Neither field, or an empty one, stays a miss.
+// The mux trusts the set of segment keys to be whole.
 #[test]
-fn a_reply_that_offers_no_key_stays_a_miss() {
-    for body in [
-        "{}",
-        "[]",
-        r#"{"UK":null,"VUK":null}"#,
-        r#"{"UK":[]}"#,
-        r#"{"title":"x"}"#,
+fn segment_keys_are_placed_by_their_index_and_must_be_complete() {
+    let body = |indexes: &[&str]| {
+        let keys: Vec<String> = (1..)
+            .zip(indexes)
+            .map(|(n, i)| {
+                format!(
+                    r#"{{"index":{i},"key":"{}"}}"#,
+                    format!("{n:02x}").repeat(16)
+                )
+            })
+            .collect();
+        format!(r#"{{"keys":[{}]}}"#, keys.join(","))
+    };
+    let keys = answer(KeyKind::Segment, 200, &body(&["2", "1", "3"])).expect("a whole set");
+    let got: Vec<_> = keys.iter().map(|k| (k.idx, k.key[0])).collect();
+    assert_eq!(got, [(0, 2), (1, 1), (2, 3)]);
+
+    for indexes in [
+        &["1", "3"][..],
+        &["2"],
+        &["1", "1"],
+        &["0", "1"],
+        &["-1"],
+        &["\"1\""],
+        &["null"],
+        &["4294967297"],
     ] {
-        let keys = interpret_reply(Ok(reply(200, body)), &BareCtx, 1).expect(body);
-        assert!(keys.is_empty(), "{body}");
+        let got = answer(KeyKind::Segment, 200, &body(indexes));
+        assert_eq!(
+            got,
+            Err(libfreemkv::error::E_KEY_SERVICE_BAD_REPLY),
+            "{indexes:?}"
+        );
     }
+    // No index at all.
+    let bare = format!(r#"{{"keys":[{{"key":"{KEY}"}}]}}"#);
+    assert!(answer(KeyKind::Segment, 200, &bare).is_err());
 }
 
-/// A `"VUK"` reply is derived LOCALLY into terminal unit keys via the
-/// disc's encrypted title keys — the service never sees or returns them
-/// directly.
+// The body is valid JSON with a key in it, so only its length can be why it is refused.
 #[test]
-fn vuk_reply_is_derived_locally_into_unit_keys() {
-    struct EncCtx;
-    impl ResolveCtx for EncCtx {
-        fn disc_hash(&self) -> &str {
-            "0x422EB"
-        }
-        fn title(&self) -> Option<&str> {
-            None
-        }
-        fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
-            None
-        }
-        fn mkb(&self) -> Result<&[u8], Error> {
-            Ok(&[])
-        }
-        fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-            Ok(&[[0x11u8; 16], [0x22u8; 16]])
-        }
-        fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
-            Ok(Vec::new())
-        }
-    }
-    let vuk_hex = "0f0e0d0c0b0a09080706050403020100";
-    let keys = interpret_reply(
-        Ok(reply(200, &format!(r#"{{"VUK":"{vuk_hex}"}}"#))),
-        &EncCtx,
-        1,
-    )
-    .expect("a VUK reply must resolve");
+fn an_answer_over_the_size_cap_is_refused_and_one_at_the_cap_is_read() {
+    let keys = format!(r#"{{"keys":[{{"key":"{KEY}"}}]}}"#);
+    let padded = |len: usize| format!("{keys}{}", " ".repeat(len - keys.len()));
     assert_eq!(
-        keys.len(),
-        2,
-        "one derived unit key per encrypted title key"
+        answer(KeyKind::Unit, 200, &padded(MAX_RESPONSE_BYTES)).map(|k| k.len()),
+        Ok(1)
     );
-    assert_eq!(keys[0].idx, 0);
-    assert_eq!(keys[1].idx, 1);
-    // Full-byte KAT: the derived keys must equal the local VUK boil over
-    // the disc's encrypted title keys (the same primitive the code calls).
-    let vuk = parse_uk(vuk_hex).unwrap();
-    let expected = crate::uks_from_vuk(&vuk, &[[0x11u8; 16], [0x22u8; 16]]);
-    assert_eq!(keys[0].key, expected[0].key);
-    assert_eq!(keys[1].key, expected[1].key);
-}
-
-/// The service answered correctly with a VUK, but the DISC's encrypted
-/// title keys could not be read — that is a disc-side condition, not a
-/// service failure, so it is `Ok(empty)`, never `Err`.
-#[test]
-fn vuk_reply_with_unreadable_enc_title_keys_is_an_empty_ok_not_an_error() {
-    struct BrokenEncCtx;
-    impl ResolveCtx for BrokenEncCtx {
-        fn disc_hash(&self) -> &str {
-            "0x422EB"
-        }
-        fn title(&self) -> Option<&str> {
-            None
-        }
-        fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
-            None
-        }
-        fn mkb(&self) -> Result<&[u8], Error> {
-            Ok(&[])
-        }
-        fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-            Err(Error::KeydbInvalid)
-        }
-        fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
-            Ok(Vec::new())
-        }
-    }
-    let vuk_hex = "0f0e0d0c0b0a09080706050403020100";
-    let keys = interpret_reply(
-        Ok(reply(200, &format!(r#"{{"VUK":"{vuk_hex}"}}"#))),
-        &BrokenEncCtx,
-        1,
-    )
-    .expect("an unreadable disc-side input must not be a source failure");
-    assert!(keys.is_empty());
+    assert_eq!(
+        answer(KeyKind::Unit, 200, &padded(MAX_RESPONSE_BYTES + 1)),
+        Err(libfreemkv::error::E_KEY_SERVICE_BAD_REPLY)
+    );
 }
 
 /// A URL that fails the ADDRESS guard is operator configuration, not the
@@ -785,13 +569,24 @@ fn address_guard_rejections_are_config_not_unreachable() {
 
 // ── The pre-flight guards in `query` (nothing leaves the process) ──────.
 
-/// A `ResolveCtx` whose MKB size and sample COUNT are dialled per guard.
-#[derive(Default)]
+/// A disc whose MKB size and number of samples a test sets.
 struct GuardCtx {
+    key_file: &'static [u8],
     mkb: Vec<u8>,
     samples: usize,
     halt: Option<Halt>,
     progress: Option<Liveness>,
+}
+impl Default for GuardCtx {
+    fn default() -> Self {
+        Self {
+            key_file: b"key file",
+            mkb: Vec::new(),
+            samples: MIN_SAMPLE_UNITS,
+            halt: None,
+            progress: None,
+        }
+    }
 }
 impl ResolveCtx for GuardCtx {
     fn disc_hash(&self) -> &str {
@@ -812,6 +607,9 @@ impl ResolveCtx for GuardCtx {
     fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
         Ok(vec![vec![0u8; 16]; self.samples])
     }
+    fn unit_key_ro(&self) -> &[u8] {
+        self.key_file
+    }
     fn halt(&self) -> Option<&Halt> {
         self.halt.as_ref()
     }
@@ -829,7 +627,6 @@ fn cleartext_http_url_is_refused_before_anything_is_sent() {
         mkb: Vec::new(),
         // Enough samples that ONLY the scheme guard can stop the request.
         samples: MIN_SAMPLE_UNITS,
-
         ..Default::default()
     };
     assert_eq!(
@@ -841,80 +638,24 @@ fn cleartext_http_url_is_refused_before_anything_is_sent() {
     );
 }
 
-/// An MKB larger than the forward cap cannot be sent; the source skips
-/// rather than truncating the MKB (which would ask about a different disc).
+// The protocol asks for the key file and for 8 samples at least: without them nothing is sent,
+// and that is no failure of the service.
 #[test]
-fn over_cap_mkb_skips_the_request() {
-    let src = OnlineSource::new("https://keyserver.test/keys", "s3cr3t");
-    let ctx = GuardCtx {
-        mkb: vec![0u8; MAX_MKB_BYTES + 1],
-        samples: MIN_SAMPLE_UNITS,
-
-        ..Default::default()
-    };
-    assert!(
-        src.get_unit_keys(&ctx)
-            .expect("an un-forwardable MKB is a skip, not a service failure")
-            .is_empty(),
-        "an over-cap MKB must skip the online source"
-    );
-}
-
-/// Too few content samples make the service's answer ambiguous (it
-/// identifies the key by which submitted unit decrypts), so the request is
-/// never built. Proven at the boundary: `MIN_SAMPLE_UNITS - 1` skips.
-#[test]
-fn too_few_samples_skips_the_request() {
-    let src = OnlineSource::new("https://keyserver.test/keys", "s3cr3t");
-    let ctx = GuardCtx {
-        mkb: Vec::new(),
-        samples: MIN_SAMPLE_UNITS - 1,
-
-        ..Default::default()
-    };
-    assert!(
-        src.get_unit_keys(&ctx)
-            .expect("under-sampling is a skip, not a service failure")
-            .is_empty(),
-        "fewer than MIN_SAMPLE_UNITS samples must skip the online source"
-    );
-}
-
-// ── MAX_RESPONSE_BYTES: the anti-OOM defence, both edges asserted so
-// `+1` can't quietly truncate, nor an off-by-one reject a legal reply.
-#[test]
-fn over_cap_reply_is_rejected_and_an_at_cap_reply_still_parses() {
-    // The over-cap body is deliberately VALID, key-bearing JSON — junk
-    // would be rejected by the parser regardless of the cap. This one is
-    // only rejectable BY the cap.
-    let head = r#"{"UK":["000102030405060708090a0b0c0d0e0f"],"pad":""#;
-    let tail = r#""}"#;
-    let over = format!(
-        "{head}{}{tail}",
-        "p".repeat(MAX_RESPONSE_BYTES + 1 - head.len() - tail.len())
-    );
-    assert_eq!(over.len(), MAX_RESPONSE_BYTES + 1);
-    assert_eq!(
-        interpret_reply(Ok(reply(200, &over)), &BareCtx, 1)
-            .expect_err("an over-cap body must not be treated as an answer")
-            .code(),
-        libfreemkv::error::E_KEY_SERVICE_BAD_REPLY,
-    );
-
-    // EXACTLY at the cap, and valid: still read and still answered. Padded
-    // with a JSON string so the length is exact and the key is real.
-    let pad = MAX_RESPONSE_BYTES - head.len() - tail.len();
-    let at_cap = format!("{head}{}{tail}", "p".repeat(pad));
-    assert_eq!(at_cap.len(), MAX_RESPONSE_BYTES);
-    let keys = interpret_reply(Ok(reply(200, &at_cap)), &BareCtx, 1)
-        .expect("a reply exactly at the cap is legal and must be read");
-    assert_eq!(keys.len(), 1, "the key in an at-cap reply must survive");
-    // The surviving key must be the planted UK bytes, not merely present.
-    assert_eq!(
-        keys[0].key,
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-        "the at-cap key must be the exact planted UK"
-    );
+fn a_disc_without_key_file_or_samples_is_not_asked_about() {
+    for ctx in [
+        GuardCtx {
+            samples: MIN_SAMPLE_UNITS - 1,
+            ..Default::default()
+        },
+        GuardCtx {
+            key_file: b"",
+            ..Default::default()
+        },
+    ] {
+        let src = source_via("nothing-to-ask.test", T_IDLE, || panic!("asked"));
+        assert!(src.get_unit_keys(&ctx).expect("a skip").is_empty());
+        assert_eq!(take_last_decode_reachability(), None);
+    }
 }
 
 // ── A bad port is CONFIG, not an outage ────────────────────────────────
@@ -976,24 +717,6 @@ fn query_against_a_guard_blocked_address_reports_a_failure_not_a_miss() {
     );
 }
 
-// `get_fmts_indexes` shares `query` with `get_unit_keys` — same
-// guard-blocked, no-network path proves it is wired up.
-#[test]
-fn get_fmts_indexes_shares_the_same_query_path() {
-    let src = OnlineSource::new("https://0.0.0.0/keys", "s3cr3t");
-    let ctx = GuardCtx {
-        mkb: Vec::new(),
-        samples: MIN_SAMPLE_UNITS,
-        ..Default::default()
-    };
-    assert_eq!(
-        src.get_fmts_indexes(&ctx)
-            .expect_err("a blocked address means the service was never asked")
-            .code(),
-        libfreemkv::error::E_KEY_SERVICE_URL_INVALID,
-    );
-}
-
 // A host that does not resolve travels `query`'s OWN `Unreachable` arm
 // (distinct from `Config` above) — still `Err`, never a genuine miss.
 #[test]
@@ -1010,74 +733,6 @@ fn query_against_an_unresolvable_host_reports_unreachable_as_a_failure() {
             .code(),
         libfreemkv::error::E_KEY_SERVICE_HOST_NOT_FOUND,
     );
-}
-
-// `vid_b64`/`title` are assembled BEFORE the address guard runs, so a
-// VID+title ctx still exercises that assembly even when the guard then
-// rejects the address (same deterministic guard-blocked path, no network).
-#[test]
-fn query_assembles_vid_and_title_before_the_address_guard_runs() {
-    struct VidTitleCtx;
-    impl ResolveCtx for VidTitleCtx {
-        fn disc_hash(&self) -> &str {
-            "0x422EB"
-        }
-        fn title(&self) -> Option<&str> {
-            Some("  My Disc Title  ")
-        }
-        fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
-            Some(libfreemkv::aacs::types::Vid([0x42u8; 16]))
-        }
-        fn mkb(&self) -> Result<&[u8], Error> {
-            Ok(&[])
-        }
-        fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-            Ok(&[])
-        }
-        fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
-            Ok(vec![vec![0u8; 16]; MIN_SAMPLE_UNITS])
-        }
-    }
-    // 0.0.0.0 needs no DNS and is unconditionally rejected — the guard
-    // fires AFTER the body (incl. vid/title) is already built.
-    let src = OnlineSource::new("https://0.0.0.0/keys", "s3cr3t");
-    assert_eq!(
-        src.get_unit_keys(&VidTitleCtx)
-            .expect_err("a blocked address means the service was never asked")
-            .code(),
-        libfreemkv::error::E_KEY_SERVICE_URL_INVALID,
-    );
-}
-
-/// A title that is present but ALL WHITESPACE must not be sent — `query`
-/// trims then checks `is_empty()` before adding the `title` field.
-#[test]
-fn query_skips_a_whitespace_only_title() {
-    struct WhitespaceTitleCtx;
-    impl ResolveCtx for WhitespaceTitleCtx {
-        fn disc_hash(&self) -> &str {
-            "0x422EB"
-        }
-        fn title(&self) -> Option<&str> {
-            Some("   ")
-        }
-        fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
-            None
-        }
-        fn mkb(&self) -> Result<&[u8], Error> {
-            Ok(&[])
-        }
-        fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-            Ok(&[])
-        }
-        fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
-            Ok(vec![vec![0u8; 16]; MIN_SAMPLE_UNITS])
-        }
-    }
-    let src = OnlineSource::new("https://0.0.0.0/keys", "s3cr3t");
-    // Reaches the same guard-blocked failure either way; this test's
-    // value is in exercising the whitespace-title branch without panic.
-    assert!(src.get_unit_keys(&WhitespaceTitleCtx).is_err());
 }
 
 // ── One agent per address set, not one per query ────────────────────── A round-robin
@@ -1136,25 +791,6 @@ fn the_agent_is_reused_per_address_set_only() {
     assert!(!Arc::ptr_eq(&first, &back));
 }
 
-/// Finding #9 regression: parse_uk must reject any non-hex byte up front so
-/// sign prefixes / whitespace can't slip through the windowed 2-char parse
-/// (`u8::from_str_radix` accepts "+5", "-A", etc.).
-#[test]
-fn parse_uk_rejects_non_hex_bytes() {
-    // Valid 32-char hex parses.
-    assert_eq!(
-        parse_uk("000102030405060708090a0b0c0d0e0f"),
-        Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
-    );
-    // Sign-prefixed window: "+5" / "-A" would parse via from_str_radix.
-    assert!(parse_uk("+5000102030405060708090a0b0c0d0e").is_none());
-    assert!(parse_uk("-A000102030405060708090a0b0c0d0e").is_none());
-    // Embedded whitespace.
-    assert!(parse_uk("00 0102030405060708090a0b0c0d0e0f").is_none());
-    // Wrong length is still rejected.
-    assert!(parse_uk("00").is_none());
-}
-
 // ── ST-K1a: stall-only key-service timeouts, mid-flight Stop (stop-design-v5 §2.7, §5.3)
 
 /// Scaled T16 idle bound for the loopback tests (60 s in production).
@@ -1170,10 +806,10 @@ fn source_via(
     idle: Duration,
     resolve: impl Fn() -> Result<Vec<SocketAddr>, (GuardFail, String)> + Send + Sync + 'static,
 ) -> OnlineSource {
-    let mut src = OnlineSource::new(format!("https://{host}/keys"), "s3cr3t");
+    let mut src = OnlineSource::new(format!("https://{host}/my-keys/decode"), "s3cr3t");
     src.test_net = Some(TestNet {
         resolve: Arc::new(resolve),
-        post_url: format!("http://{host}/keys"),
+        base_url: format!("http://{host}/my-keys"),
         idle,
     });
     src
@@ -1190,7 +826,7 @@ fn ctx_with_mkb(len: usize) -> GuardCtx {
 /// What the loopback stub does with its one connection.
 #[derive(Clone, Copy)]
 enum Stub {
-    /// Read the whole request, then answer with this status and `{}`.
+    /// Read the whole request, then answer with this status and [`NO_KEYS`].
     Answer(u16),
     /// Read the whole request, then never answer.
     NeverAnswer,
@@ -1198,12 +834,10 @@ enum Stub {
     StallUpload,
     /// Answer 200 with a 100-byte body, send 5 bytes of it, then stall.
     StallBody,
-    /// Answer 200, then send an `n`-byte JSON body one byte per `gap`.
+    /// Answer 200, then [`NO_KEYS`], then `n` spaces, one per `gap`.
     TrickleBody { n: usize, gap: Duration },
-    /// Read the body `chunk` bytes per `gap`, then answer 200 with `{}`.
+    /// Read the body `chunk` bytes per `gap`, then answer 200 with [`NO_KEYS`].
     SlowReader { chunk: usize, gap: Duration },
-    /// Read the whole request, then answer 200 with this body.
-    Body(&'static str),
 }
 
 // Reads one request head and returns it as sent.
@@ -1270,7 +904,7 @@ fn stub_server(kind: Stub) -> SocketAddr {
         match kind {
             Stub::Answer(code) => {
                 read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
-                let _ = sock.write_all(format!("{}{{}}", ok(code, 2)).as_bytes());
+                let _ = sock.write_all(format!("{}{NO_KEYS}", ok(code, NO_KEYS.len())).as_bytes());
             }
             Stub::NeverAnswer => {
                 read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
@@ -1279,27 +913,23 @@ fn stub_server(kind: Stub) -> SocketAddr {
             Stub::StallUpload => std::thread::sleep(STUB_HOLD),
             Stub::StallBody => {
                 read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
-                let _ = sock.write_all(format!("{}{{\"UK\"", ok(200, 100)).as_bytes());
+                let _ = sock.write_all(format!("{}{{\"keys\"", ok(200, 100)).as_bytes());
                 std::thread::sleep(STUB_HOLD);
             }
             Stub::TrickleBody { n, gap } => {
                 read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
-                let _ = sock.write_all(ok(200, n).as_bytes());
-                let body = format!("{{{}}}", " ".repeat(n - 2));
-                for b in body.bytes() {
+                let head = ok(200, NO_KEYS.len() + n);
+                let _ = sock.write_all(format!("{head}{NO_KEYS}").as_bytes());
+                for _ in 0..n {
                     std::thread::sleep(gap);
-                    if sock.write_all(&[b]).is_err() {
+                    if sock.write_all(b" ").is_err() {
                         return;
                     }
                 }
             }
             Stub::SlowReader { chunk, gap } => {
                 read_body(&mut sock, len, chunk, gap);
-                let _ = sock.write_all(format!("{}{{}}", ok(200, 2)).as_bytes());
-            }
-            Stub::Body(body) => {
-                read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
-                let _ = sock.write_all(format!("{}{body}", ok(200, body.len())).as_bytes());
+                let _ = sock.write_all(format!("{}{NO_KEYS}", ok(200, NO_KEYS.len())).as_bytes());
             }
         }
         let _ = sock.flush();
@@ -1335,7 +965,7 @@ fn query_cancelled_after(
             std::time::Instant::now()
         })
     };
-    let out = src.query_with(ctx, &halt);
+    let out = src.query_with(KeyKind::Unit, ctx, &halt);
     let returned = std::time::Instant::now();
     let cancelled = canceller.join().expect("canceller");
     (out, returned.saturating_duration_since(cancelled))
@@ -1418,7 +1048,7 @@ fn slot_cap_waits_halt_aware() {
     });
     let spawn_query = |halt: Halt| {
         let src = src.clone();
-        std::thread::spawn(move || src.query_with(&ctx_with_mkb(0), &halt))
+        std::thread::spawn(move || src.query_with(KeyKind::Unit, &ctx_with_mkb(0), &halt))
     };
     let first_four: Vec<_> = (0..4).map(|_| spawn_query(Halt::new())).collect();
     assert!(eventually(Duration::from_secs(2), || entered
@@ -1475,7 +1105,7 @@ fn slow_trickle_response_not_timed_out() {
     assert!(gap * n as u32 > 3 * T_IDLE, "total must exceed 3 × idle");
     let addr = stub_server(Stub::TrickleBody { n, gap });
     let src = source_via("kt4.test", T_IDLE, move || Ok(vec![addr]));
-    let out = src.query_with(&ctx_with_mkb(0), &Halt::new());
+    let out = src.query_with(KeyKind::Unit, &ctx_with_mkb(0), &Halt::new());
     assert_eq!(out.expect("a moving reply is never timed out"), Vec::new());
 }
 
@@ -1486,7 +1116,7 @@ fn stalled_response_body_times_out_on_idle() {
     let addr = stub_server(Stub::StallBody);
     let src = source_via("kt5.test", T_IDLE, move || Ok(vec![addr]));
     let t0 = std::time::Instant::now();
-    let out = src.query_with(&ctx_with_mkb(0), &Halt::new());
+    let out = src.query_with(KeyKind::Unit, &ctx_with_mkb(0), &Halt::new());
     let took = t0.elapsed();
     assert_eq!(
         out.expect_err("a stalled reply is no answer").code(),
@@ -1512,7 +1142,7 @@ fn slow_upload_not_timed_out() {
     let addr = stub_server(Stub::SlowReader { chunk, gap });
     let src = source_via("kt6.test", T_IDLE, move || Ok(vec![addr]));
     let t0 = std::time::Instant::now();
-    let out = src.query_with(&ctx_with_mkb(mkb), &Halt::new());
+    let out = src.query_with(KeyKind::Unit, &ctx_with_mkb(mkb), &Halt::new());
     assert!(
         t0.elapsed() > 3 * T_IDLE,
         "the upload must outlast 3 × idle to prove anything"
@@ -1556,7 +1186,7 @@ fn await_first_byte_budget_expires_without_first_byte() {
     let addr = stub_server(Stub::NeverAnswer);
     let src = source_via("kt7.test", T_IDLE, move || Ok(vec![addr]));
     let t0 = std::time::Instant::now();
-    let out = src.query_with(&ctx_with_mkb(mkb), &Halt::new());
+    let out = src.query_with(KeyKind::Unit, &ctx_with_mkb(mkb), &Halt::new());
     let took = t0.elapsed();
     assert_eq!(
         out.expect_err("no first byte is no answer").code(),
@@ -1584,7 +1214,7 @@ fn reachability_recorded_on_caller_thread_only_on_result() {
     for (host, code) in [("kt8a.test", 200u16), ("kt8b.test", 503)] {
         let addr = stub_server(Stub::Answer(code));
         let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-        let _ = src.query_with(&ctx_with_mkb(0), &Halt::new());
+        let _ = src.query_with(KeyKind::Unit, &ctx_with_mkb(0), &Halt::new());
         assert_eq!(
             take_last_decode_reachability(),
             Some(DecodeReachability::Status(code)),
@@ -1742,12 +1372,16 @@ fn a_pending_stop_returns_before_the_body_is_built() {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(vec![vec![0u8; 16]; MIN_SAMPLE_UNITS])
         }
+        fn unit_key_ro(&self) -> &[u8] {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            b"key file"
+        }
     }
     let src = source_via("kt1c.test", T_IDLE, || Ok(Vec::new()));
     let halt = Halt::new();
     halt.cancel();
     let ctx = CountingCtx(AtomicUsize::new(0));
-    let out = src.query_with(&ctx, &halt);
+    let out = src.query_with(KeyKind::Unit, &ctx, &halt);
     assert_eq!(
         out.expect_err("stopped").code(),
         libfreemkv::error::E_HALTED
@@ -1762,8 +1396,8 @@ fn a_pending_stop_returns_before_the_body_is_built() {
 
 // ── KU-K1: `last_failure_was_transport` (J13, J15) ──────────────────────
 
-// KU J23: the service derives keys from the VID it is sent (`vid_b64`; KS-16 "Kvu =
-// AES-G(Km, IDv)"), so a Missing piece might open with the disc's VID in hand (E7034).
+// KU J23: the VID is part of the request, so a Missing piece might open with the disc's VID in
+// hand (E7034).
 #[test]
 fn online_source_uses_the_vid() {
     assert!(OnlineSource::new("https://keyserver.test/keys", "s3cr3t").uses_vid());
@@ -1850,21 +1484,21 @@ fn last_failure_was_transport_resets_on_success() {
 // `last_failure_was_transport` must PEEK it, not TAKE it (never ask twice).
 #[test]
 fn recording_last_failure_does_not_erase_the_reachability_slot() {
-    let addr = stub_server(Stub::Answer(422));
+    let addr = stub_server(Stub::Answer(404));
     let src = source_via("kuk1f.test", T_IDLE, move || Ok(vec![addr]));
     assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
     assert_eq!(
         take_last_decode_reachability(),
-        Some(DecodeReachability::Status(422)),
+        Some(DecodeReachability::Status(404)),
         "get_unit_keys must leave the slot for a later caller (e.g. the server) to read"
     );
 
-    let addr = stub_server(Stub::Answer(422));
+    let addr = stub_server(Stub::Answer(404));
     let src = source_via("kuk1g.test", T_IDLE, move || Ok(vec![addr]));
     assert!(src.get_fmts_indexes(&ctx_with_mkb(0)).unwrap().is_empty());
     assert_eq!(
         take_last_decode_reachability(),
-        Some(DecodeReachability::Status(422)),
+        Some(DecodeReachability::Status(404)),
         "get_fmts_indexes must leave the slot too"
     );
 }
@@ -1925,6 +1559,7 @@ fn stop_during_stalled_post_returns_halted_via_ctx_halt() {
     let src = source_via("stk1b1.test", T_IDLE, move || Ok(vec![addr]));
     let halt = Halt::new();
     let ctx = GuardCtx {
+        key_file: b"key file",
         mkb: Vec::new(),
         samples: MIN_SAMPLE_UNITS,
         halt: Some(halt.clone()),
@@ -1956,6 +1591,7 @@ fn progress_bumps_during_a_slow_body() {
     let src = Arc::new(source_via("stk1b2.test", T_IDLE, move || Ok(vec![addr])));
     let progress = Liveness::new();
     let ctx = GuardCtx {
+        key_file: b"key file",
         mkb: Vec::new(),
         samples: MIN_SAMPLE_UNITS,
         halt: None,
@@ -1972,7 +1608,7 @@ fn progress_bumps_during_a_slow_body() {
     let out = handle.join().expect("query thread");
     assert!(mid_flight > 0, "progress must bump before the trickle ends");
     assert_eq!(
-        out.expect("a trickled {} body is a genuine miss"),
+        out.expect("a trickled answer without keys is a genuine miss"),
         Vec::new()
     );
     assert!(
@@ -1990,6 +1626,7 @@ fn busy_is_held_during_the_call() {
     let src = Arc::new(source_via("stk1b3.test", T_IDLE, move || Ok(vec![addr])));
     let progress = Liveness::new();
     let ctx = GuardCtx {
+        key_file: b"key file",
         mkb: Vec::new(),
         samples: MIN_SAMPLE_UNITS,
         halt: None,
@@ -2129,125 +1766,15 @@ fn query_slot_is_released_only_when_the_last_one_drops() {
 }
 
 #[test]
-fn title_keys_ctx_is_an_empty_shell_around_the_title_keys() {
-    let none = TitleKeysCtx(None);
-    assert_eq!(none.disc_hash(), "");
-    assert_eq!(none.title(), None);
-    assert!(none.vid().is_none());
-    assert!(none.mkb().unwrap().is_empty());
-    assert!(none.enc_title_keys().is_err());
-    assert!(none.samples(4).unwrap().is_empty());
-
-    let some = TitleKeysCtx(Some(vec![[7u8; 16], [9u8; 16]]));
-    assert_eq!(some.enc_title_keys().unwrap(), &[[7u8; 16], [9u8; 16]]);
-    let empty = TitleKeysCtx(Some(Vec::new()));
-    assert!(empty.enc_title_keys().unwrap().is_empty());
-}
-
-#[test]
 fn query_with_clears_the_previous_reachability() {
     set_last_decode_reachability(Some(DecodeReachability::Transport));
     let src = OnlineSource::new("", "");
-    assert!(src.query_with(&BareCtx, &Halt::new()).unwrap().is_empty());
-    assert_eq!(take_last_decode_reachability(), None);
-}
-
-#[test]
-fn an_mkb_exactly_at_the_cap_is_still_forwarded() {
-    let src = OnlineSource::new("https://0.0.0.0/keys", "s3cr3t");
-    let ctx = GuardCtx {
-        mkb: vec![0u8; MAX_MKB_BYTES],
-        samples: MIN_SAMPLE_UNITS,
-        ..Default::default()
-    };
     assert!(
-        src.get_unit_keys(&ctx).is_err(),
-        "at-cap MKB reaches the address guard, not the skip"
+        src.query_with(KeyKind::Unit, &GuardCtx::default(), &Halt::new())
+            .unwrap()
+            .is_empty()
     );
-}
-
-#[test]
-fn interpret_reply_classifies_http_errors_by_status() {
-    for (status, want) in [
-        (401u16, libfreemkv::error::E_KEY_SERVICE_UNAUTHORIZED),
-        (403, libfreemkv::error::E_KEY_SERVICE_UNAUTHORIZED),
-        (429, libfreemkv::error::E_KEY_SERVICE_RATE_LIMITED),
-    ] {
-        let err = interpret_reply(Err(ureq::Error::StatusCode(status)), &BareCtx, 1)
-            .expect_err("an HTTP error is a source failure");
-        assert_eq!(err.code(), want, "HTTP {status}");
-    }
-}
-
-#[test]
-fn a_reply_one_byte_over_the_cap_is_rejected_even_if_the_prefix_is_valid() {
-    let head = r#"{"UK":["000102030405060708090a0b0c0d0e0f"]}"#;
-    let over = format!("{head}{}", " ".repeat(MAX_RESPONSE_BYTES + 1 - head.len()));
-    assert_eq!(over.len(), MAX_RESPONSE_BYTES + 1);
-    assert_eq!(
-        interpret_reply(Ok(reply(200, &over)), &BareCtx, 1)
-            .expect_err("over-cap is never an answer")
-            .code(),
-        libfreemkv::error::E_KEY_SERVICE_BAD_REPLY,
-    );
-}
-
-struct TitleCtx(Option<&'static str>);
-impl ResolveCtx for TitleCtx {
-    fn disc_hash(&self) -> &str {
-        "0x422EB"
-    }
-    fn title(&self) -> Option<&str> {
-        self.0
-    }
-    fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
-        None
-    }
-    fn mkb(&self) -> Result<&[u8], Error> {
-        Ok(&[])
-    }
-    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-        Ok(&[])
-    }
-    fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
-        Ok(vec![vec![0u8; 16]; MIN_SAMPLE_UNITS])
-    }
-}
-
-// One-connection loopback stub that hands back the request body it received.
-fn body_capture_stub() -> (SocketAddr, mpsc::Receiver<String>) {
-    use std::io::Write as _;
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let Ok((mut sock, _)) = listener.accept() else {
-            return;
-        };
-        let len = read_head(&mut sock);
-        let mut body = vec![0u8; len];
-        let _ = sock.read_exact(&mut body);
-        let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
-        let _ =
-            sock.write_all(b"HTTP/1.1 200 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
-    });
-    (addr, rx)
-}
-
-#[test]
-fn the_request_carries_a_trimmed_title_only_when_nonempty() {
-    for (title, want) in [
-        (Some("  My Disc  "), Some("My Disc")),
-        (Some("   "), None),
-        (None, None),
-    ] {
-        let (addr, rx) = body_capture_stub();
-        let src = source_via("title-body.test", T_IDLE, move || Ok(vec![addr]));
-        src.query_with(&TitleCtx(title), &Halt::new()).unwrap();
-        let body: serde_json::Value =
-            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
-        assert_eq!(body.get("title").and_then(|t| t.as_str()), want);
-    }
+    assert_eq!(take_last_decode_reachability(), None);
 }
 
 // ── Pasted settings, the connection test, and one code per failure ─────
@@ -2265,7 +1792,7 @@ fn a_pasted_line_break_or_space_does_not_stop_the_request() {
     assert_eq!(src.secret, "s3cr3t");
     src.test_net = Some(TestNet {
         resolve: Arc::new(move || Ok(vec![addr])),
-        post_url: "http://paste.test/keys".into(),
+        base_url: "http://paste.test/keys".into(),
         idle: T_IDLE,
     });
     assert_eq!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap(), Vec::new());
@@ -2410,77 +1937,48 @@ fn a_failure_names_how_far_the_request_got() {
     assert_eq!(at(true, 99, true).stage(), "reading the answer");
 }
 
-// The test request reaches the service with the token, so a rip's failure shows up here too.
 #[test]
 fn the_connection_test_reports_what_the_service_said() {
     use libfreemkv::error as c;
     for (status, want) in [
         (204, Ok(KeyserverAnswer::TokenAccepted)),
         (404, Ok(KeyserverAnswer::TokenNotConfirmed(404))),
-        (200, Ok(KeyserverAnswer::TokenNotConfirmed(200))),
+        // A web site of some other kind.
+        (200, Err(c::E_KEY_SERVICE_BAD_REPLY)),
+        (302, Err(c::E_KEY_SERVICE_BAD_REPLY)),
         (401, Err(c::E_KEY_SERVICE_UNAUTHORIZED)),
         (429, Err(c::E_KEY_SERVICE_RATE_LIMITED)),
         (503, Err(c::E_KEY_SERVICE_SERVER_ERROR)),
     ] {
-        let sent = if status < 300 {
-            Ok(reply(status, ""))
-        } else {
-            Err(ureq::Error::StatusCode(status))
-        };
-        let got = interpret_check(sent, 1).map_err(|e| e.code());
+        let got = interpret_status(Ok(reply(status, ""))).map_err(|e| e.code());
         assert_eq!(got, want, "HTTP {status}");
     }
-}
-
-#[test]
-fn the_connection_test_sends_no_disc_data() {
-    let (addr, request) = body_capture_stub();
-    let src = source_via("check.test", T_IDLE, move || Ok(vec![addr]));
-    assert_eq!(
-        src.test_connection().unwrap(),
-        KeyserverAnswer::TokenNotConfirmed(200)
-    );
-    assert_eq!(request.recv().unwrap(), r#"{"check":true}"#);
 
     let refused: SocketAddr = ([127, 0, 0, 1], 1).into();
     let src = source_via("check2.test", T_IDLE, move || Ok(vec![refused]));
     assert_eq!(
         src.test_connection().unwrap_err().code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE
+        c::E_KEY_SERVICE_UNAVAILABLE
     );
     assert_eq!(
         take_last_decode_reachability(),
-        None,
-        "a test leaves no verdict"
+        Some(DecodeReachability::Transport)
     );
 }
 
-// ── 3xx, unreadable answers, the scheme's spelling ─────────────────────
-
-// Only 404, 422 and a 200 without a key are contracted misses; a redirect is not followed,
-// so the service never looked the disc up.
-#[test]
-fn a_redirect_is_a_bad_reply_not_a_miss() {
-    use libfreemkv::error as c;
-    for status in [301u16, 302, 307, 308] {
-        let got = interpret_reply(Ok(reply(status, "{}")), &BareCtx, 1).map_err(|e| e.code());
-        assert_eq!(got, Err(c::E_KEY_SERVICE_BAD_REPLY), "HTTP {status}");
-        assert_eq!(
-            take_last_decode_reachability(),
-            Some(DecodeReachability::Status(status))
-        );
-        let got = interpret_check(Ok(reply(status, "")), 1).map_err(|e| e.code());
-        assert_eq!(got, Err(c::E_KEY_SERVICE_BAD_REPLY), "check {status}");
-    }
-}
+// ── Unreadable answers, the scheme's spelling ──────────────────────────
 
 // An answer the client cannot read is still an answer: it is not retried for 60 s.
 #[test]
 fn an_unreadable_answer_is_not_a_transport_failure() {
-    clear_decode_reachability();
-    let err = send_failure(&ureq::Error::LargeResponseHeader(70_000, 65_536), 1);
+    let mut head = b"HTTP/1.1 200 X\r\nX-Long: ".to_vec();
+    head.resize(200_000, b'x');
+    let addr = raw_reply_stub(head);
+    let src = source_via("long-head.test", T_IDLE, move || Ok(vec![addr]));
+    let err = src.get_unit_keys(&ctx_with_mkb(0)).expect_err("unreadable");
     assert_eq!(err.code(), libfreemkv::error::E_KEY_SERVICE_BAD_REPLY);
     assert_eq!(take_last_decode_reachability(), None);
+    assert!(!src.last_failure_was_transport());
 }
 
 // RFC 3986 §3.1: a scheme's case does not matter. Cleartext http stays refused in any case.
@@ -2494,7 +1992,7 @@ fn the_https_scheme_is_accepted_in_any_case() {
         let mut src = OnlineSource::new(url, "tok");
         src.test_net = Some(TestNet {
             resolve: Arc::new(move || Ok(vec![addr])),
-            post_url: "http://case.test/keys".into(),
+            base_url: "http://case.test/keys".into(),
             idle: T_IDLE,
         });
         assert_eq!(
@@ -2508,64 +2006,147 @@ fn the_https_scheme_is_accepted_in_any_case() {
     }
 }
 
-// ── What is sent, and what a key reply becomes ─────────────────────────
+// ── The example requests and answers of `tests/protocol` ───────────────
 
-struct FullCtx;
-impl ResolveCtx for FullCtx {
+/// An example for those who write a service. The client is tested with the same file.
+macro_rules! example {
+    ($name:literal) => {
+        include_str!(concat!("../tests/protocol/", $name))
+    };
+}
+
+/// The disc an example request is about.
+struct ExampleDisc {
+    key_file: Vec<u8>,
+    mkb: Vec<u8>,
+    vid: Option<[u8; 16]>,
+    samples: Vec<Vec<u8>>,
+}
+
+impl ExampleDisc {
+    fn of(request: &serde_json::Value) -> Self {
+        let bytes = |v: &serde_json::Value| {
+            let text = v.as_str().expect("Base64 text");
+            let b64 = base64::engine::general_purpose::STANDARD;
+            b64.decode(text).expect("standard Base64")
+        };
+        Self {
+            key_file: bytes(&request["key_file"]),
+            mkb: request.get("mkb").map(bytes).unwrap_or_default(),
+            vid: hex_field(request, "volume_id"),
+            samples: request["samples"]
+                .as_array()
+                .expect("samples")
+                .iter()
+                .map(bytes)
+                .collect(),
+        }
+    }
+}
+
+impl ResolveCtx for ExampleDisc {
     fn disc_hash(&self) -> &str {
-        "0x422EB"
+        ""
     }
     fn title(&self) -> Option<&str> {
-        None
+        Some("EXAMPLE_DISC")
     }
     fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
-        Some(libfreemkv::aacs::types::Vid([0x42; 16]))
+        self.vid.map(libfreemkv::aacs::types::Vid)
     }
     fn mkb(&self) -> Result<&[u8], Error> {
-        Ok(b"mkb bytes")
+        Ok(&self.mkb)
     }
     fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-        Ok(&[[0x11; 16], [0x22; 16]])
+        Ok(&[])
     }
-    fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
-        Ok((0..MIN_SAMPLE_UNITS).map(|i| vec![i as u8; 16]).collect())
+    fn samples(&self, n: usize) -> Result<Vec<Vec<u8>>, Error> {
+        Ok(self.samples.iter().take(n).cloned().collect())
     }
     fn unit_key_ro(&self) -> &[u8] {
-        b"key file bytes"
+        &self.key_file
+    }
+}
+
+// The client sends each example request, understands its answer, and the first key of that
+// answer opens every sample. So the files are right, and a service can be tested with them.
+#[test]
+fn the_client_sends_the_example_requests_and_reads_the_example_answers() {
+    for (kind, host, request, answer) in [
+        (
+            KeyKind::Unit,
+            "example-unit.test",
+            example!("unit-request.json"),
+            example!("unit-answer.json"),
+        ),
+        (
+            KeyKind::Segment,
+            "example-segment.test",
+            example!("segment-request.json"),
+            example!("segment-answer.json"),
+        ),
+    ] {
+        let want: serde_json::Value = serde_json::from_str(request).expect("JSON");
+        let disc = ExampleDisc::of(&want);
+        assert_eq!(disc.samples.len(), MIN_SAMPLE_UNITS);
+
+        let (addr, seen) = scripted_service(vec![(200, answer)]);
+        let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
+        let keys = match kind {
+            KeyKind::Unit => src.get_unit_keys(&disc),
+            KeyKind::Segment => src.get_fmts_indexes(&disc),
+        }
+        .expect("keys");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0]
+                .head
+                .starts_with("POST /my-keys/v1/keys HTTP/1.1\r\n"),
+            "{}",
+            seen[0].head
+        );
+        let sent: serde_json::Value = serde_json::from_str(&seen[0].body).expect("JSON");
+        assert!(sent == want, "the {} request differs", kind.name());
+
+        assert_eq!(keys.iter().map(|k| k.idx).collect::<Vec<_>>(), [0, 1]);
+        for sample in &disc.samples {
+            let opened = |key: &[u8; 16]| {
+                let mut unit = sample.clone();
+                libfreemkv::test_util::decrypt_unit(&mut unit, key);
+                unit.chunks(192).all(|packet| packet[4] == 0x47)
+            };
+            assert_eq!(sample.len(), 6144);
+            assert!(opened(&keys[0].key) && !opened(&keys[1].key));
+        }
     }
 }
 
 #[test]
-fn the_request_carries_the_key_file_mkb_vid_and_samples() {
-    let (addr, rx) = body_capture_stub();
-    let src = source_via("fields.test", T_IDLE, move || Ok(vec![addr]));
-    src.query_with(&FullCtx, &Halt::new()).unwrap();
-    let body: serde_json::Value =
-        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
-    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-    assert_eq!(body["inf_b64"], b64(b"key file bytes"));
-    assert_eq!(body["mkb_b64"], b64(b"mkb bytes"));
-    assert_eq!(body["vid_b64"], b64(&[0x42; 16]));
-    let units: Vec<String> = (0..MIN_SAMPLE_UNITS).map(|i| b64(&[i as u8; 16])).collect();
-    assert_eq!(body["units_b64"], serde_json::json!(units));
+fn the_client_reads_the_example_host_certificate() {
+    let sent = Ok(reply(200, example!("host-cert-answer.json")));
+    let cert = interpret_host_cert(sent).expect("an answer");
+    assert_eq!(cert.expect("a certificate").certificate[..4], [2, 0, 0, 92]);
 }
 
-// The whole path: a VUK reply is turned into keys with the title keys read before the POST.
+// At most 64 samples go out, and what was not read is left out of the request.
 #[test]
-fn a_key_reply_comes_back_through_get_unit_keys() {
-    let addr = stub_server(Stub::Body(r#"{"VUK":"0f0e0d0c0b0a09080706050403020100"}"#));
-    let src = source_via("vuk-e2e.test", T_IDLE, move || Ok(vec![addr]));
-    let vuk = parse_uk("0f0e0d0c0b0a09080706050403020100").unwrap();
-    assert_eq!(
-        src.get_unit_keys(&FullCtx).unwrap(),
-        crate::uks_from_vuk(&vuk, &[[0x11; 16], [0x22; 16]])
-    );
-
-    let addr = stub_server(Stub::Body(r#"{"UK":["000102030405060708090a0b0c0d0e0f"]}"#));
-    let src = source_via("uk-e2e.test", T_IDLE, move || Ok(vec![addr]));
-    let keys = src.get_unit_keys(&FullCtx).unwrap();
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].key[15], 0x0f);
+fn a_request_has_64_samples_at_most_and_no_field_for_what_is_missing() {
+    let (addr, seen) = scripted_service(vec![(200, NO_KEYS)]);
+    let src = source_via("fields.test", T_IDLE, move || Ok(vec![addr]));
+    let disc = ExampleDisc {
+        key_file: b"key file".to_vec(),
+        mkb: Vec::new(),
+        vid: None,
+        samples: vec![vec![0xc0; 16]; 70],
+    };
+    assert!(src.get_unit_keys(&disc).unwrap().is_empty());
+    let sent: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
+    let mut fields: Vec<_> = sent.as_object().unwrap().keys().collect();
+    fields.sort();
+    assert_eq!(fields, ["key_file", "samples", "type"]);
+    assert_eq!(sent["samples"].as_array().unwrap().len(), 64);
 }
 
 // A lookup thread that never starts drops its closure, which must free the host's slot.
@@ -2614,7 +2195,7 @@ fn the_logged_address_kinds_tell_a_local_filter_from_the_internet() {
     assert_eq!(kinds(&[]), "");
 }
 
-// ── A 404 to a key request: one connection test says whether the token is good ──
+// ── A 404 to a key request: the status says whether the token is good ──
 
 /// One request as a stub received it.
 struct Request {
@@ -2622,16 +2203,19 @@ struct Request {
     body: String,
 }
 
-/// A key service answering one request per connection with the next of `statuses` (0: never
-/// answers). It keeps each request; once the list is used up it refuses connections.
-fn scripted_service(statuses: &'static [u16]) -> (SocketAddr, Arc<Mutex<Vec<Request>>>) {
+/// An answer of a service that has no key, as a 200.
+const NO_KEYS: &str = r#"{"keys":[]}"#;
+
+/// A key service answering one request per connection with the next of `answers` (status 0:
+/// never answers). It keeps each request; once the list is used up it refuses connections.
+fn scripted_service(answers: Vec<(u16, &'static str)>) -> (SocketAddr, Arc<Mutex<Vec<Request>>>) {
     use std::io::Write as _;
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
     let addr = listener.local_addr().expect("address");
     let seen: Arc<Mutex<Vec<Request>>> = Arc::default();
     let requests = seen.clone();
     std::thread::spawn(move || {
-        for &status in statuses {
+        for (status, answer) in answers {
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
             };
@@ -2646,11 +2230,10 @@ fn scripted_service(statuses: &'static [u16]) -> (SocketAddr, Arc<Mutex<Vec<Requ
                 std::thread::sleep(STUB_HOLD);
                 return;
             }
-            let body = if status == 200 { "{}" } else { "" };
             let _ = sock.write_all(
                 format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
                 )
                 .as_bytes(),
             );
@@ -2660,37 +2243,52 @@ fn scripted_service(statuses: &'static [u16]) -> (SocketAddr, Arc<Mutex<Vec<Requ
     (addr, seen)
 }
 
-const CHECK_BODY: &str = r#"{"check":true}"#;
+/// [`scripted_service`] with no body in any answer.
+fn bare_service(statuses: &[u16]) -> (SocketAddr, Arc<Mutex<Vec<Request>>>) {
+    scripted_service(statuses.iter().map(|&s| (s, "")).collect())
+}
+
+/// The method and path of a request.
+fn asked(r: &Request) -> &str {
+    r.head.split(" HTTP/").next().unwrap_or_default()
+}
 
 #[test]
-fn a_404_is_followed_by_one_connection_test_per_source() {
-    let (addr, seen) = scripted_service(&[404, 204, 404, 404]);
+fn the_status_is_asked_once_per_source_and_only_after_a_404() {
+    let (addr, seen) = scripted_service(vec![(200, NO_KEYS), (404, ""), (204, ""), (404, "")]);
     let src = source_via("tok404a.test", T_IDLE, move || Ok(vec![addr]));
-    for _ in 0..2 {
+    for status in [200, 404, 404] {
         assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
         assert_eq!(
             take_last_decode_reachability(),
-            Some(DecodeReachability::Status(404))
+            Some(DecodeReachability::Status(status))
         );
     }
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 3, "two key requests and one test");
-    assert_eq!(seen[1].body, CHECK_BODY);
-    assert_ne!(seen[2].body, CHECK_BODY);
+    let key_request = "POST /my-keys/v1/keys";
+    assert_eq!(
+        seen.iter().map(asked).collect::<Vec<_>>(),
+        [
+            key_request,
+            key_request,
+            "GET /my-keys/v1/status",
+            key_request
+        ]
+    );
 }
 
-// Whatever becomes of the test, the answer stays the miss the service gave.
+// Whatever becomes of it, the answer stays the "no" the service gave.
 #[test]
-fn a_connection_test_that_does_not_confirm_the_token_keeps_the_miss() {
+fn a_status_that_does_not_confirm_the_token_keeps_the_miss() {
     for (host, statuses) in [
         ("tok404b.test", &[404, 404][..]),
-        ("tok404c.test", &[404, 401][..]),
-        ("tok404d.test", &[404, 503][..]),
-        // No second connection: the test itself fails to connect.
-        ("tok404e.test", &[404][..]),
+        ("tok404c.test", &[404, 401]),
+        ("tok404d.test", &[404, 503]),
+        // No second connection: the status request fails to connect.
+        ("tok404e.test", &[404]),
     ] {
-        let (addr, seen) = scripted_service(statuses);
-        let resolves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (addr, seen) = bare_service(statuses);
+        let resolves = Arc::new(AtomicUsize::new(0));
         let count = resolves.clone();
         let src = source_via(host, T_IDLE, move || {
             count.fetch_add(1, Ordering::SeqCst);
@@ -2698,7 +2296,7 @@ fn a_connection_test_that_does_not_confirm_the_token_keeps_the_miss() {
         });
         let keys = src.get_unit_keys(&ctx_with_mkb(0));
         assert!(keys.expect("still a miss").is_empty(), "{host}");
-        assert_eq!(resolves.load(Ordering::SeqCst), 2, "{host}: the test ran");
+        assert_eq!(resolves.load(Ordering::SeqCst), 2, "{host}: it was asked");
         assert_eq!(seen.lock().unwrap().len(), statuses.len(), "{host}");
         assert!(!src.last_failure_was_transport(), "{host}");
         assert_eq!(
@@ -2710,22 +2308,8 @@ fn a_connection_test_that_does_not_confirm_the_token_keeps_the_miss() {
 }
 
 #[test]
-fn only_a_404_adds_a_request() {
-    for (host, status) in [("tok422.test", 422u16), ("tok200.test", 200)] {
-        let (addr, seen) = scripted_service(if status == 422 {
-            &[422, 204]
-        } else {
-            &[200, 204]
-        });
-        let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-        assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
-        assert_eq!(seen.lock().unwrap().len(), 1, "HTTP {status}");
-    }
-}
-
-#[test]
 fn a_stop_during_the_connection_test_is_a_stop() {
-    let (addr, seen) = scripted_service(&[404, 0]);
+    let (addr, seen) = bare_service(&[404, 0]);
     let src = source_via("tok404s.test", T_STOP_IDLE, move || Ok(vec![addr]));
     let halt = Halt::new();
     let canceller = {
@@ -2735,7 +2319,7 @@ fn a_stop_during_the_connection_test_is_a_stop() {
             halt.cancel();
         })
     };
-    let out = src.query_with(&ctx_with_mkb(0), &halt);
+    let out = src.query_with(KeyKind::Unit, &ctx_with_mkb(0), &halt);
     canceller.join().expect("canceller");
     assert_eq!(
         out.expect_err("stopped, not a miss").code(),
@@ -2745,29 +2329,35 @@ fn a_stop_during_the_connection_test_is_a_stop() {
 
 // ── The headers as sent, and what the log says of a rejected token ─────
 
-// The key request, the test after its 404 and the connection test all go out through the one
-// `send`: each carries the token and the type of its body.
 #[test]
-fn every_request_carries_the_token_and_its_content_type() {
-    let (addr, seen) = scripted_service(&[404, 204, 204]);
+fn every_request_carries_the_token_and_only_a_key_request_a_body() {
+    let (addr, seen) = bare_service(&[404, 204, 204]);
     let src = source_via("headers.test", T_IDLE, move || Ok(vec![addr]));
     assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
     assert_eq!(
         src.test_connection().unwrap(),
         KeyserverAnswer::TokenAccepted
     );
+    assert_eq!(
+        take_last_decode_reachability(),
+        Some(DecodeReachability::Status(204))
+    );
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 3);
     for r in seen.iter() {
         let sent = |name| header_values(&r.head, name);
-        assert_eq!(sent("authorization"), ["Bearer s3cr3t"], "{}", r.body);
-        assert_eq!(sent("content-type"), ["application/json"], "{}", r.body);
+        assert_eq!(sent("authorization"), ["Bearer s3cr3t"], "{}", r.head);
+        if asked(r).starts_with("POST") {
+            assert_eq!(sent("content-type"), ["application/json"]);
+        } else {
+            assert!(r.body.is_empty() && sent("content-type").is_empty());
+        }
     }
 }
 
 #[test]
 fn without_a_token_no_authorization_header_is_sent() {
-    let (addr, seen) = scripted_service(&[200]);
+    let (addr, seen) = scripted_service(vec![(200, NO_KEYS)]);
     let mut src = source_via("no-token.test", T_IDLE, move || Ok(vec![addr]));
     src.secret = String::new();
     assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
@@ -2806,13 +2396,13 @@ impl tracing::Subscriber for LogCapture {
 
 // What a key request answered with `statuses` logs. It runs here, not on a worker: the
 // subscriber is this thread's.
-fn key_request_log(host: &str, statuses: &'static [u16]) -> String {
-    let (addr, _seen) = scripted_service(statuses);
+fn key_request_log(host: &str, statuses: &[u16]) -> String {
+    let (addr, _seen) = bare_service(statuses);
     let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-    let job = PostJob {
+    let job = KeyJob {
         endpoint: src.endpoint(),
-        body: serde_json::json!({}),
-        title_keys: TitleKeysCtx(None),
+        kind: KeyKind::Unit,
+        body: "{}".into(),
         halt: Halt::new(),
         progress: None,
         token_checked: src.token_checked.clone(),
@@ -2828,22 +2418,19 @@ fn key_request_log(host: &str, statuses: &'static [u16]) -> String {
     log.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-// A 401 to the test is a verdict on the token. "Could not be tested" sent the user to look
-// for a network fault or a missing key.
+// A 404 alone sent users to look for a missing key when it was the token.
 #[test]
-fn the_log_says_when_the_service_rejected_the_token_after_a_404() {
-    for (host, statuses) in [
-        ("toklog401.test", &[404, 401][..]),
-        ("toklog403.test", &[404, 403][..]),
+fn the_log_says_whether_the_token_may_be_why_there_is_no_key() {
+    for (host, statuses, want) in [
+        ("toklog204.test", [404, 204], "accepts the token"),
+        ("toklog404.test", [404, 404], "did not accept the token"),
+        ("toklog401.test", [404, 401], "did not accept the token"),
+        ("toklog503.test", [404, 503], "could not be tested"),
     ] {
-        let log = key_request_log(host, statuses);
-        assert!(log.contains("rejected the token"), "{host}: {log}");
-        assert!(!log.contains("could not be tested"), "{host}: {log}");
+        let log = key_request_log(host, &statuses);
+        assert!(log.contains(want), "{host}: {log}");
         assert!(!log.contains("s3cr3t"), "{host}: the token is in the log");
     }
-    let log = key_request_log("toklog503.test", &[404, 503]);
-    assert!(log.contains("could not be tested"), "{log}");
-    assert!(!log.contains("rejected the token"), "{log}");
 }
 
 // ── Compressed answers and faults of the secure connection ─────────────
@@ -2872,7 +2459,7 @@ fn a_damaged_compressed_answer_is_told_apart_from_a_cut_one() {
     use libfreemkv::error as c;
     use std::io::Write as _;
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(br#"{"UK":["000102030405060708090a0b0c0d0e0f"]}"#)
+    gz.write_all(br#"{"keys":[{"key":"00112233445566778899aabbccddeeff"}]}"#)
         .unwrap();
     let whole = gz.finish().unwrap();
     let n = whole.len();
@@ -2946,7 +2533,7 @@ fn a_failed_tls_handshake_is_no_answer() {
     });
     let mut src = source_via("not-tls.test", T_IDLE, move || Ok(vec![addr]));
     if let Some(net) = src.test_net.as_mut() {
-        net.post_url = "https://not-tls.test/keys".into();
+        net.base_url = "https://not-tls.test".into();
     }
     let err = src
         .get_unit_keys(&ctx_with_mkb(0))
@@ -2966,7 +2553,7 @@ fn pasted_bidi_marks_are_removed() {
     }
 }
 
-// ── GET /hostcert ──────────────────────────────────────────────────────
+// ── GET /v1/host-cert ──────────────────────────────────────────────────────
 
 /// Long enough that only the test's own action ends a wait for a slow stub.
 const T_CERT_IDLE: Duration = Duration::from_secs(15);
@@ -2981,7 +2568,7 @@ fn priv_hex() -> String {
 }
 
 fn cert_json(cert: &str, private: &str) -> String {
-    format!(r#"{{"cert":"{cert}","priv":"{private}"}}"#)
+    format!(r#"{{"certificate":"{cert}","private_key":"{private}"}}"#)
 }
 
 fn good_reply() -> (u16, String) {
@@ -3036,7 +2623,7 @@ fn cert_service(
     (addr, seen)
 }
 
-// A source at `https://{host}/decode`, on a day that does not change. The store is shared by
+// A source of `source_via`, on a day that does not change. The store is shared by
 // the whole process, so each test has its own hosts.
 fn cert_source(
     host: &str,
@@ -3044,10 +2631,6 @@ fn cert_source(
     resolve: impl Fn() -> Result<Vec<SocketAddr>, (GuardFail, String)> + Send + Sync + 'static,
 ) -> OnlineSource {
     let mut src = source_via(host, idle, resolve);
-    src.base_url = format!("https://{host}/decode");
-    if let Some(net) = src.test_net.as_mut() {
-        net.post_url = format!("http://{host}/decode");
-    }
     src.utc_day = || 20_000;
     src
 }
@@ -3062,8 +2645,7 @@ fn scan_cert(src: &OnlineSource) -> Option<HostCert> {
 }
 
 fn cert_key(src: &OnlineSource) -> CertKey {
-    let endpoint = src.host_cert_endpoint().expect("a /decode URL");
-    (endpoint.url, endpoint.secret)
+    (src.base_url.clone(), src.secret.clone())
 }
 
 // Callers waiting for the request in flight for `src`.
@@ -3093,7 +2675,10 @@ fn a_host_cert_is_fetched_once_and_served_to_every_scan() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "one request for all of them");
     let head = &seen[0];
-    assert!(head.starts_with("GET /hostcert HTTP/1.1\r\n"), "{head}");
+    assert!(
+        head.starts_with("GET /my-keys/v1/host-cert HTTP/1.1\r\n"),
+        "{head}"
+    );
     assert_eq!(header_values(head, "authorization"), ["Bearer s3cr3t"]);
     for name in ["content-length", "transfer-encoding", "content-type"] {
         assert!(header_values(head, name).is_empty(), "{name}: no body");
@@ -3105,7 +2690,7 @@ fn a_host_cert_is_fetched_once_and_served_to_every_scan() {
 #[test]
 fn a_refusal_is_not_asked_again_before_the_next_utc_day() {
     static DAY: AtomicU64 = AtomicU64::new(1);
-    for status in [204u16, 302, 307, 400, 401, 403, 404, 429, 503] {
+    for status in [204u16, 302, 307, 400, 401, 403, 404, 429] {
         DAY.store(1, Ordering::SeqCst);
         let (addr, seen) = cert_service(Duration::ZERO, vec![bare(status), good_reply()]);
         let host = format!("hc-final-{status}.test");
@@ -3151,7 +2736,7 @@ fn a_new_token_asks_again() {
 // A fault of the service's own, or silence: the next scan asks once more, then no scan does.
 #[test]
 fn no_answer_allows_one_more_request_by_the_next_scan() {
-    for status in [0u16, 500, 502, 504] {
+    for status in [0u16, 408, 425, 500, 502, 503] {
         let (addr, seen) = cert_service(Duration::ZERO, vec![bare(status)]);
         let host = format!("hc-retry-{status}.test");
         let src = cert_source(&host, T_IDLE, move || Ok(vec![addr]));
@@ -3173,8 +2758,9 @@ fn no_answer_allows_one_more_request_by_the_next_scan() {
 #[test]
 fn a_connection_that_fails_allows_one_more_request() {
     let refused: SocketAddr = ([127, 0, 0, 1], 1).into();
-    let cut =
-        raw_reply_stub(b"HTTP/1.1 200 X\r\nContent-Length: 250\r\n\r\n{\"cert\":\"02".to_vec());
+    let cut = raw_reply_stub(
+        b"HTTP/1.1 200 X\r\nContent-Length: 250\r\n\r\n{\"certificate\":\"02".to_vec(),
+    );
     for (host, addrs) in [
         ("hc-refused.test", Some(vec![refused])),
         ("hc-cut.test", Some(vec![cut])),
@@ -3196,9 +2782,12 @@ fn a_connection_that_fails_allows_one_more_request() {
 #[test]
 fn a_reply_of_any_other_shape_is_no_certificate() {
     let (cert, private) = (cert_hex(), priv_hex());
-    let settled = |body: &str| match interpret_host_cert(Ok(reply(200, body)), Instant::now()) {
-        CertOutcome::Settled(cert) => cert,
-        _ => panic!("a whole answer settles the session"),
+    let settled = |body: &str| match interpret_host_cert(Ok(reply(200, body))) {
+        Ok(cert) => Some(cert.expect("a 200 has one")),
+        Err(e) => {
+            assert_eq!(e.code(), libfreemkv::error::E_KEY_SERVICE_BAD_REPLY);
+            None
+        }
     };
     for (what, body) in [
         ("short certificate", cert_json(&cert[..182], &private)),
@@ -3225,9 +2814,15 @@ fn a_reply_of_any_other_shape_is_no_certificate() {
             "0x in the length",
             cert_json(&format!("0x{}", &cert[..182]), &private),
         ),
-        ("no key", format!(r#"{{"cert":"{cert}"}}"#)),
-        ("no certificate", format!(r#"{{"priv":"{private}"}}"#)),
-        ("null", format!(r#"{{"cert":null,"priv":"{private}"}}"#)),
+        ("no key", format!(r#"{{"certificate":"{cert}"}}"#)),
+        (
+            "no certificate",
+            format!(r#"{{"private_key":"{private}"}}"#),
+        ),
+        (
+            "null",
+            format!(r#"{{"certificate":null,"private_key":"{private}"}}"#),
+        ),
         ("an array", format!(r#"["{cert}","{private}"]"#)),
         ("not JSON", "<html>gateway</html>".to_string()),
         ("cut JSON", cert_json(&cert, &private).replace('}', "")),
@@ -3235,7 +2830,8 @@ fn a_reply_of_any_other_shape_is_no_certificate() {
     ] {
         assert!(settled(&body).is_none(), "{what}");
     }
-    let extra = format!(r#"{{"v":2,"cert":"{cert}","priv":"{private}","x":{{"y":[1]}}}}"#);
+    let extra =
+        format!(r#"{{"v":2,"certificate":"{cert}","private_key":"{private}","x":{{"y":[1]}}}}"#);
     assert!(settled(&extra).is_some(), "unknown fields are ignored");
 
     // At the size cap it still counts; one byte more does not.
@@ -3452,31 +3048,6 @@ fn with_every_worker_slot_taken_the_scan_goes_on_without_a_request() {
     assert!(scan_cert(&src).is_some());
 }
 
-#[test]
-fn only_a_decode_url_has_a_host_cert_url_beside_it() {
-    for (decode, want) in [
-        ("https://k.test/decode", Some("https://k.test/hostcert")),
-        (
-            "https://k.test:8443/prefix/decode",
-            Some("https://k.test:8443/prefix/hostcert"),
-        ),
-        ("https://decode/decode", Some("https://decode/hostcert")),
-        ("https://decode", None),
-        ("https:///decode", None),
-        ("https://k.test", None),
-        ("https://k.test/", None),
-        ("https://k.test/keys", None),
-        ("https://k.test/decode/", None),
-        ("https://k.test/decode/v2", None),
-        ("https://k.test/predecode", None),
-        ("https://k.test/keys?next=/decode", None),
-        ("https://k.test/keys#/decode", None),
-        ("", None),
-    ] {
-        assert_eq!(host_cert_url(decode).as_deref(), want, "{decode}");
-    }
-}
-
 // This request says nothing about a disc's key, so the last lookup's verdict stays as it was.
 #[test]
 fn a_host_cert_request_leaves_the_decode_verdict_alone() {
@@ -3488,7 +3059,7 @@ fn a_host_cert_request_leaves_the_decode_verdict_alone() {
         let (addr, _seen) = cert_service(Duration::ZERO, vec![reply]);
         let src = cert_source(host, T_IDLE, move || Ok(vec![addr]));
         for transport in [true, false] {
-            let verdict = Some(DecodeReachability::Status(422));
+            let verdict = Some(DecodeReachability::Status(404));
             set_last_decode_reachability(verdict);
             src.last_failure_transport
                 .store(transport, Ordering::Relaxed);
@@ -3514,10 +3085,10 @@ fn the_log_holds_no_certificate_key_or_token() {
     let requests = replies.len();
     let (addr, seen) = cert_service(Duration::ZERO, replies);
     let src = cert_source("hc-log.test", T_IDLE, move || Ok(vec![addr]));
-    let endpoint = src.host_cert_endpoint().expect("a /decode URL");
+    let endpoint = src.endpoint();
     let refused: SocketAddr = ([127, 0, 0, 1], 1).into();
     let down = cert_source("hc-log-down.test", T_IDLE, move || Ok(vec![refused]));
-    let down = down.host_cert_endpoint().expect("a /decode URL");
+    let down = down.endpoint();
     let log = Arc::new(Mutex::new(String::new()));
     // As in `key_request_log`: a second live dispatcher keeps the callsites enabled.
     let _other = tracing::Dispatch::new(LogCapture(Arc::default()));
