@@ -32,17 +32,31 @@ tracing = "0.1"
 [features]
 # `set_last_decode_reachability`, for consumers' tests only (enable in dev-dependencies).
 test-hooks = []
+# Accepts `http://127.0.0.1:<port>` too, to reach the mock key service of `examples/`. For tests
+# only: never enable it in a build that others get.
+http-on-loopback = []
 
 [dev-dependencies]
 # `test_util` fixtures (`decrypt_unit`, …) for this crate's tests (keys-upfront
 # KU-P1). CI resolves it through the sibling path patch.
 libfreemkv = { version = "1.8", features = ["test-util"] }
+# The hashes the mock key service checks and reports. libfreemkv uses the same versions.
+sha1 = "0.11"
+sha2 = "0.11"
+
+[[test]]
+name = "mock_service"
+required-features = ["http-on-loopback"]
 
 # KEYDB load/lookup timings: `cargo bench --bench keydb`. Plain `fn main`
 # timing, no bench framework, so no extra dependencies.
 [[bench]]
 name = "keydb"
 harness = false
+
+# The mock key service and its test hash more than 100 MB.
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

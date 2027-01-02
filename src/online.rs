@@ -70,12 +70,21 @@ enum GuardFail {
     Unreachable,
 }
 
+// What follows `http://` in the address of a mock key service on this machine, `None` for every
+// other address. Only with the test feature `http-on-loopback`, which no release is built with.
+fn http_on_loopback(url: &str) -> Option<&str> {
+    let authority = url.strip_prefix("http://")?;
+    let is_mock = authority.starts_with("127.0.0.1:") && !authority.contains('@');
+    (cfg!(feature = "http-on-loopback") && is_mock).then_some(authority)
+}
+
 // The `(host, port)` a key-service URL names; `Config` when it is not an https URL with a host.
 fn split_authority(url: &str) -> Result<(String, u16), (GuardFail, String)> {
     // ONLY https: a key request carries key material and a replayable
     // bearer token, so cleartext `http://` is refused here in the shared guard —
     // a standing operator fault (`Config`) caught once at config time, not per rip.
-    let Some(authority) = url.strip_prefix("https://") else {
+    let https = url.strip_prefix("https://");
+    let Some(authority) = https.or_else(|| http_on_loopback(url)) else {
         return Err((
             GuardFail::Config,
             "URL scheme must be https:// (cleartext http:// is refused)".into(),
@@ -881,7 +890,7 @@ impl OnlineSource {
     fn check_config(&self) -> Result<(), Error> {
         // The requests carry key material and, when configured, a replayable bearer token:
         // never over plaintext.
-        if !self.base_url.starts_with("https://") {
+        if !self.base_url.starts_with("https://") && http_on_loopback(&self.base_url).is_none() {
             tracing::error!(
                 target: "freemkv::keysource",
                 error_code = Error::KeyServiceUrlInvalid.code(),

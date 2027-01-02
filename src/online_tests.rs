@@ -654,6 +654,19 @@ fn cleartext_http_url_is_refused_before_anything_is_sent() {
     );
 }
 
+// The mock key service has no certificate, so a build for tests may reach it over http.
+#[test]
+#[cfg(not(feature = "http-on-loopback"))]
+fn http_is_refused_for_this_machine_too() {
+    assert!(check_keyserver_url_static("http://127.0.0.1:8787").is_err());
+    let src = OnlineSource::new("http://127.0.0.1:8787", "");
+    let code = src.get_unit_keys(&ctx_with_mkb(0)).map_err(|e| e.code());
+    assert_eq!(
+        code.expect_err("refused"),
+        libfreemkv::error::E_KEY_SERVICE_URL_INVALID
+    );
+}
+
 // A service is always given 8 samples at least: without them nothing is sent, and that is no
 // failure of the service.
 #[test]
