@@ -18,7 +18,9 @@ publish = false
 # bare version req to the libfreemkv git tag (local dev overrides it to a path).
 libfreemkv = "1.8"
 # OnlineSource: the key service protocol over HTTPS.
-ureq = "3"
+# ureq without its own crypto library (aws-lc, 2 MB more): `agent_config` gives it `ring`.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde_json = "1"
 # KeydbSource::save: decompress a downloaded keydb (.zip / .gz). Same versions
 # already in the resolved graph via libfreemkv — no new tree, no new HTTP stack.

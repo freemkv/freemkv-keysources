@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use libfreemkv::aacs::types::{HostCert, UnitKey};
@@ -14,8 +14,11 @@ use libfreemkv::keysource::{DecodeSampleSet, DiscFile, MIN_SAMPLE_UNITS, Resolve
 // loopback and link-local are valid home-network targets. One rule shared with libfreemkv.
 use libfreemkv::mux::is_blocked_ip;
 use libfreemkv::{Error, Halt, KeySource};
-use ureq::config::Config;
+use rustls::crypto::{CryptoProvider, ring};
+use ureq::config::{Config, ConfigBuilder};
 use ureq::http::Uri;
+use ureq::tls::TlsConfig;
+use ureq::typestate::AgentScope;
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::time::Duration as UreqDuration;
 use ureq::unversioned::transport::{
@@ -551,6 +554,15 @@ impl<In: Transport> Transport for IdleTransport<In> {
     }
 }
 
+/// What every HTTP client of freemkv starts from. ureq is built without a crypto library, so an
+/// agent with any other start fails each HTTPS request.
+pub fn agent_config() -> ConfigBuilder<AgentScope> {
+    static RING: LazyLock<Arc<CryptoProvider>> =
+        LazyLock::new(|| Arc::new(ring::default_provider()));
+    let tls = TlsConfig::builder().unversioned_rustls_crypto_provider(RING.clone());
+    Config::builder().tls_config(tls.build())
+}
+
 /// Build a ureq agent that follows zero redirects (so a public URL can't
 /// 30x-redirect to an internal host) and pins DNS resolution to `pinned`
 /// (the addresses already validated by [`resolve_and_guard`]).
@@ -561,7 +573,7 @@ fn hardened_agent(pinned: Vec<SocketAddr>) -> ureq::Agent {
 // `hardened_agent` with a caller-chosen idle bound, so the stall rules are testable at scale.
 // Per spec, stop-design-v5 §2.7: "There is **no total cap.**" — no phase total is configured.
 fn hardened_agent_with(pinned: Vec<SocketAddr>, idle: Duration) -> ureq::Agent {
-    let config = Config::builder()
+    let config = agent_config()
         .max_redirects(0)
         // Every status is an answer, and this file says what it means.
         .http_status_as_error(false)

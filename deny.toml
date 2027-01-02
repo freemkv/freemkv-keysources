@@ -29,6 +29,7 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "warn"   # transitive dupes (digest 0.10/0.11 etc.) are noise, not a gate
 wildcards = "deny"
+deny = [{ crate = "aws-lc-sys", reason = "a second crypto library, 2 MB; ureq is given ring" }]
 # The freemkv siblings resolve as path deps under CI's path-patch layout, which
 # reads as a wildcard version req. That is internal, not a supply-chain wildcard.
 allow-wildcard-paths = true

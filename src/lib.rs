@@ -22,7 +22,7 @@ pub use keydb_format::{DiscEntry, KeyDb};
 #[cfg(feature = "test-hooks")]
 pub use online::set_last_decode_reachability;
 pub use online::{
-    DecodeReachability, KeyserverAnswer, KeyserverUrlRejection, OnlineSource,
+    DecodeReachability, KeyserverAnswer, KeyserverUrlRejection, OnlineSource, agent_config,
     check_keyserver_url_static, clean_pasted, take_last_decode_reachability,
     validate_keyserver_url,
 };

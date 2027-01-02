@@ -213,6 +213,21 @@ fn hardened_agent_connects_to_the_pinned_address_not_dns() {
     assert_eq!(header_values(head, "host"), ["keyserver.test"]);
 }
 
+// Without a crypto library the call would fail before it sends a byte of the handshake.
+#[test]
+fn an_https_request_of_the_agent_starts_the_tls_handshake() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let agent = hardened_agent(vec![addr]);
+    let call = std::thread::spawn(move || agent.get("https://keyserver.test/").call());
+    let mut record_type = [0];
+    let mut sock = listener.accept().unwrap().0;
+    sock.read_exact(&mut record_type).expect("a handshake");
+    assert_eq!(record_type, [22]);
+    drop(sock);
+    assert!(call.join().unwrap().is_err());
+}
+
 // ureq 3 defaults to `Proxy::try_from_env()`; PinnedResolver would send the proxy connection to
 // the key service's address, failing every lookup. Checked in a child so no test mutates env.
 #[test]
