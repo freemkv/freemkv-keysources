@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::aacs::types::DeviceKey;
+use crate::aacs::types::{DeviceKey, Vid};
 use crate::keydb_format::{DiscEntry, KeydbHostCert};
-use crate::source::Progress;
+use crate::source::{Halt, Progress, ResolveCtx};
 
 /// Counts the progress it hears of.
 #[derive(Default)]
@@ -188,4 +188,72 @@ impl tracing::Subscriber for LogCapture {
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A disc, which gives a source exactly what a case needs.
+#[derive(Default)]
+pub(crate) struct Disc {
+    pub(crate) hash: &'static str,
+    pub(crate) vid: Option<Vid>,
+    pub(crate) mkb: Vec<u8>,
+    pub(crate) enc_title_keys: Vec<[u8; 16]>,
+    pub(crate) unit_key_ro: Vec<u8>,
+    pub(crate) halt: Option<Halt>,
+}
+
+impl ResolveCtx for Disc {
+    fn disc_hash(&self) -> &str {
+        self.hash
+    }
+    fn vid(&self) -> Option<Vid> {
+        self.vid
+    }
+    fn mkb(&self) -> &[u8] {
+        &self.mkb
+    }
+    fn enc_title_keys(&self) -> &[[u8; 16]] {
+        &self.enc_title_keys
+    }
+    fn samples(&self, _n: usize) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+    fn unit_key_ro(&self) -> &[u8] {
+        &self.unit_key_ro
+    }
+    fn halt(&self) -> Option<&Halt> {
+        self.halt.as_ref()
+    }
+}
+
+// One record of an MKB: its type, its length with this head, and `body`.
+fn mkb_record(kind: u8, body: &[u8]) -> Vec<u8> {
+    let length = (4 + body.len() as u32).to_be_bytes();
+    [&[kind], &length[1..], body].concat()
+}
+
+// Known answers, made outside this crate: the one C-value of an MKB opens with the processing
+// key of `PK_ROW` (slot 0), or with what AES-G3 makes of the device key of `DK_ROW` (slot 0x17).
+fn mkb(slot: u8, cvalue: u128) -> Vec<u8> {
+    let verify = 0x05A7_4CC9_D02E_9F4B_42DF_2C0A_AD79_58F4_u128;
+    [
+        mkb_record(0x10, &[0, 0, 0, 0x20, 0, 0, 0, 0x52]),
+        mkb_record(0x86, &verify.to_be_bytes()),
+        mkb_record(0x04, &[slot, 0x00, 0x00, 0x04, 0x00]),
+        mkb_record(0x05, &cvalue.to_be_bytes()),
+    ]
+    .concat()
+}
+
+/// What both MKBs open to.
+pub(crate) const MEDIA_KEY: [u8; 16] = 0xA0A1_A2A3_A4A5_A6A7_A8A9_AAAB_ACAD_AEAF_u128.to_be_bytes();
+pub(crate) const PK_ROW: &str = "| PK | 0x112233445566778899aabbccddeeff00";
+pub(crate) const DK_ROW: &str = "| DK | DEVICE_KEY 0x22222222222222222222222222222222 \
+    | DEVICE_NODE 0x0800 | KEY_UV 0x00000400 | KEY_U_MASK_SHIFT 0x17";
+
+pub(crate) fn pk_mkb() -> Vec<u8> {
+    mkb(0, 0x7223_9680_B5C5_2B9D_63E9_EC92_CFAF_DE1B)
+}
+
+pub(crate) fn dk_mkb() -> Vec<u8> {
+    mkb(0x17, 0x5272_E2EB_E6B7_BCD5_2D4C_9043_AD26_2B55)
 }

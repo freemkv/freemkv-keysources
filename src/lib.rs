@@ -3,8 +3,10 @@
 //! orders its sources.
 
 mod bridge;
+mod candidates;
 mod error;
 mod halt;
+mod key_files;
 mod keydb;
 /// The `keydb.cfg` parser (`KeyDb`, `DiscEntry`, …). Public: parsing the keydb
 /// is not secret — freemkv uses it, and so do tools that build a disc registry
@@ -18,7 +20,9 @@ pub mod source;
 #[path = "fixtures_tests.rs"]
 mod test_fixtures;
 
+pub use candidates::{Candidate, Candidates, Found, Kept, Missing, Origin};
 pub use error::Error;
+pub use key_files::{KeyFile, KeyFiles};
 pub use keydb::{KeydbSource, UpdateResult};
 pub use keydb_format::{DiscEntry, KeyDb};
 #[cfg(feature = "test-hooks")]

@@ -199,6 +199,18 @@ fn rows_in_other_forms_and_over_lines_match_the_parser() {
     }
 }
 
+// As many lines as a download can have: the time must grow with them, not with their square,
+// which takes minutes here.
+#[test]
+fn a_file_of_nothing_but_backslashes_is_read_in_one_pass() {
+    let text = "\\\n".repeat(300_000) + "0xaa = T\n";
+    let start = std::time::Instant::now();
+    assert_parity("backslashes", &text, &["0xaa"]);
+    let row = format!("0xaa = T {text}0xbb = U\n");
+    assert_parity("backslashes-in-a-row", &row, &["0xaa", "0xbb"]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+}
+
 #[test]
 fn an_empty_or_comment_only_keydb_matches_the_parser() {
     assert_parity("empty", "", &["0xaabb"]);

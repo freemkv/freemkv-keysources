@@ -1,44 +1,13 @@
 use super::*;
-use crate::test_fixtures::{hc_row, key, log_of, scratch};
+use crate::aacs::derive::{decrypt_unit_key, derive_vuk};
+use crate::aacs::types::Vid;
+use crate::test_fixtures::{
+    DK_ROW, Disc, MEDIA_KEY, PK_ROW, dk_mkb, hc_row, key, log_of, pk_mkb, scratch,
+};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 const HASH: &str = "0xaabb";
-
-/// A disc, which gives a source exactly what a case needs.
-#[derive(Default)]
-struct Disc {
-    hash: &'static str,
-    vid: Option<Vid>,
-    mkb: Vec<u8>,
-    enc_title_keys: Vec<[u8; 16]>,
-    unit_key_ro: Vec<u8>,
-    halt: Option<Halt>,
-}
-
-impl ResolveCtx for Disc {
-    fn disc_hash(&self) -> &str {
-        self.hash
-    }
-    fn vid(&self) -> Option<Vid> {
-        self.vid
-    }
-    fn mkb(&self) -> &[u8] {
-        &self.mkb
-    }
-    fn enc_title_keys(&self) -> &[[u8; 16]] {
-        &self.enc_title_keys
-    }
-    fn samples(&self, _n: usize) -> Vec<Vec<u8>> {
-        Vec::new()
-    }
-    fn unit_key_ro(&self) -> &[u8] {
-        &self.unit_key_ro
-    }
-    fn halt(&self) -> Option<&Halt> {
-        self.halt.as_ref()
-    }
-}
 
 fn disc() -> Disc {
     Disc {
@@ -101,7 +70,7 @@ fn entry() -> DiscEntry {
 fn resolve(entry: DiscEntry, disc: &Disc) -> UnitKeyResolution {
     let mut db = KeyDb::empty();
     db.disc_entries.insert(entry.disc_hash.clone(), entry);
-    KeydbSource::resolve_from(&db, disc)
+    KeydbSource::resolve(&KeydbRead::Stream(db.into()), disc)
 }
 
 // An HD DVD title-key file with a title key in each of `slots` (1-based).
@@ -296,45 +265,24 @@ fn a_matched_disc_says_why_it_has_no_key_or_not_all() {
     }
 }
 
-// One record of an MKB: its type, its length with this head, and `body`.
-fn mkb_record(kind: u8, body: &[u8]) -> Vec<u8> {
-    let length = (4 + body.len() as u32).to_be_bytes();
-    [&[kind], &length[1..], body].concat()
-}
-
-// Known answers, made outside this crate: the MKB's one C-value opens with the processing key
-// `PK` (slot 0), or with the one that AES-G3 makes of the device key `DK` (slot 0x17).
 #[test]
 fn the_keydbs_processing_and_device_keys_open_the_discs_mkb() {
-    const PK: &str = "| PK | 0x112233445566778899aabbccddeeff00";
     const WRONG_PK: &str = "| PK | 0x00000000000000000000000000000000";
-    const DK: &str = "| DK | DEVICE_KEY 0x22222222222222222222222222222222 | DEVICE_NODE 0x0800 \
-                      | KEY_UV 0x00000400 | KEY_U_MASK_SHIFT 0x17";
-    let pk_cvalue = 0x7223_9680_B5C5_2B9D_63E9_EC92_CFAF_DE1B_u128;
-    let dk_cvalue = 0x5272_E2EB_E6B7_BCD5_2D4C_9043_AD26_2B55_u128;
-    let verify = 0x05A7_4CC9_D02E_9F4B_42DF_2C0A_AD79_58F4_u128;
-    let mk = 0xA0A1_A2A3_A4A5_A6A7_A8A9_AAAB_ACAD_AEAF_u128;
-    let opened = boiled(derive_vuk(&mk.to_be_bytes(), &[0x42; 16]));
-    for (pool_row, slot, cvalue, hash, want) in [
-        (PK, 0, pk_cvalue, HASH, &opened[..]),
-        (DK, 0x17, dk_cvalue, HASH, &opened[..]),
-        (WRONG_PK, 0, pk_cvalue, HASH, &[]),
+    let opened = boiled(derive_vuk(&MEDIA_KEY, &[0x42; 16]));
+    for (pool_row, mkb, hash, want) in [
+        (PK_ROW, pk_mkb(), HASH, &opened[..]),
+        (DK_ROW, dk_mkb(), HASH, &opened[..]),
+        (WRONG_PK, pk_mkb(), HASH, &[]),
         // A disc that the keydb does not have.
-        (PK, 0, pk_cvalue, "0xccdd", &opened[..]),
-        (DK, 0x17, dk_cvalue, "0xccdd", &opened[..]),
-        (WRONG_PK, 0, pk_cvalue, "0xccdd", &[]),
-        (DK, 0x17, pk_cvalue, "0xccdd", &[]),
+        (PK_ROW, pk_mkb(), "0xccdd", &opened[..]),
+        (DK_ROW, dk_mkb(), "0xccdd", &opened[..]),
+        (WRONG_PK, pk_mkb(), "0xccdd", &[]),
+        (DK_ROW, pk_mkb(), "0xccdd", &[]),
     ] {
-        let mkb = [
-            mkb_record(0x10, &[0, 0, 0, 0x20, 0, 0, 0, 0x52]),
-            mkb_record(0x86, &verify.to_be_bytes()),
-            mkb_record(0x04, &[slot, 0x00, 0x00, 0x04, 0x00]),
-            mkb_record(0x05, &cvalue.to_be_bytes()),
-        ];
         let mut disc = Disc {
             hash,
             vid: Some(Vid([0x42; 16])),
-            mkb: mkb.concat(),
+            mkb,
             enc_title_keys: ENC.to_vec(),
             ..disc()
         };
@@ -407,6 +355,17 @@ fn host_certs_come_best_first() {
     let certs = src.host_certs(None).unwrap();
     let order: Vec<u8> = certs.iter().map(|c| c.certificate[0]).collect();
     assert_eq!(order, [0xA1, 0xB2, 0x72, 0x68]);
+}
+
+/// Among certificates that are equal by revocation, those with the bus encryption flag come first.
+#[test]
+fn a_host_cert_that_can_undo_bus_encryption_goes_before_its_equals() {
+    let text = [0xA0, 0xB1, 0xC0, 0xD1].map(|b| hc_row("HC", b, ""));
+    let revoked = [0x60, 0x71].map(|b| hc_row("HC", b, " ; Revoked in MKBv72"));
+    let text = revoked.concat() + &text.concat();
+    let certs = KeydbSource::new(fresh("bus-flag", text)).host_certs(None);
+    let order: Vec<u8> = certs.unwrap().iter().map(|c| c.certificate[0]).collect();
+    assert_eq!(order, [0xB1, 0xD1, 0xA0, 0xC0, 0x71, 0x60]);
 }
 
 // ── A keydb that is missing or cannot be used ──────────────────────────
