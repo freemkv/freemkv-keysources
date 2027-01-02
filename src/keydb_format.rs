@@ -1,7 +1,7 @@
 //! AACS Key Database parsing — KEYDB.cfg format.
 //!
-//! The parser, serialiser and row rules of this crate. `aacs::keydb` reads the same format for one
-//! disc, as libaacs does: looser, without host certificates and without counting what it skips.
+//! The parser, serialiser and row rules of this crate. libfreemkv's libaacs layer has a small reader
+//! of its own, which finds the keys of one disc as libaacs does.
 //! [`crate::KeydbSource`] and its line index run the same row checks as [`KeyDb::parse`], so a
 //! change to which rows load belongs here. [`KeyDb::load`] returns a plain
 //! [`std::io::Result`], not this crate's error.
