@@ -390,7 +390,7 @@ fn an_answer_over_the_size_cap_is_refused_and_one_at_the_cap_is_read() {
 // ── The disc and the service of these tests ────────────────────────────
 
 /// The disc hash as libfreemkv gives it.
-const DISC_HASH: &str = "0x422EB0112233445566778899AABBCCDDEEFF0011";
+const DISC_HASH: &str = "0xABABABABABABABABABABABABABABABABABABABAB";
 
 /// A disc whose MKB size and number of samples a test sets.
 struct GuardCtx {
@@ -860,10 +860,7 @@ fn the_decode_reachability_hook_plants_what_take_reads_once() {
 
 #[test]
 fn a_disc_hash_goes_out_as_40_hex_digits_or_not_at_all() {
-    assert_eq!(
-        protocol_hash(DISC_HASH).as_deref(),
-        Some("422eb0112233445566778899aabbccddeeff0011")
-    );
+    assert_eq!(protocol_hash(DISC_HASH), Some("ab".repeat(20)));
     for bad in ["", "0x", "0x422EB", &"g".repeat(40), &"0".repeat(41)] {
         assert_eq!(protocol_hash(bad), None, "{bad}");
     }
