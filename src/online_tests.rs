@@ -1,6 +1,10 @@
+use super::disc::{Keys, ask_keys, read_keys};
 use super::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::AtomicU64;
+
+#[path = "online/disc_tests.rs"]
+mod disc_exchange;
 
 // ── The address as entered ─────────────────────────────────────────────
 
@@ -408,7 +412,11 @@ fn reply(status: u16, body: &str) -> ureq::http::Response<ureq::Body> {
 }
 
 fn answer(kind: KeyKind, status: u16, body: &str) -> Result<Vec<UnitKey>, u16> {
-    interpret_keys(Ok(reply(status, body)), kind).map_err(|e| e.code())
+    match read_keys(reply(status, body), kind) {
+        Ok(Keys::Given(keys)) => Ok(keys),
+        Ok(Keys::Missing(names)) => panic!("a 409 was not expected: {names:?}"),
+        Err(e) => Err(e.code()),
+    }
 }
 
 // A 5xx was once read as "no key", which sent users looking for a key that was not missing.
@@ -569,11 +577,15 @@ fn address_guard_rejections_are_config_not_unreachable() {
 
 // ── The pre-flight guards in `query` (nothing leaves the process) ──────.
 
+/// The disc hash as libfreemkv gives it.
+const DISC_HASH: &str = "0x422EB0112233445566778899AABBCCDDEEFF0011";
+
 /// A disc whose MKB size and number of samples a test sets.
 struct GuardCtx {
     key_file: &'static [u8],
     mkb: Vec<u8>,
     samples: usize,
+    bdplus: fn() -> Result<Vec<DiscFile>, Error>,
     halt: Option<Halt>,
     progress: Option<Liveness>,
 }
@@ -583,6 +595,7 @@ impl Default for GuardCtx {
             key_file: b"key file",
             mkb: Vec::new(),
             samples: MIN_SAMPLE_UNITS,
+            bdplus: || Ok(Vec::new()),
             halt: None,
             progress: None,
         }
@@ -590,7 +603,7 @@ impl Default for GuardCtx {
 }
 impl ResolveCtx for GuardCtx {
     fn disc_hash(&self) -> &str {
-        "0x422EB"
+        DISC_HASH
     }
     fn title(&self) -> Option<&str> {
         None
@@ -609,6 +622,9 @@ impl ResolveCtx for GuardCtx {
     }
     fn unit_key_ro(&self) -> &[u8] {
         self.key_file
+    }
+    fn bdplus_files(&self) -> Result<Vec<DiscFile>, Error> {
+        (self.bdplus)()
     }
     fn halt(&self) -> Option<&Halt> {
         self.halt.as_ref()
@@ -638,23 +654,27 @@ fn cleartext_http_url_is_refused_before_anything_is_sent() {
     );
 }
 
-// The protocol asks for the key file and for 8 samples at least: without them nothing is sent,
-// and that is no failure of the service.
+// A service is always given 8 samples at least: without them nothing is sent, and that is no
+// failure of the service.
 #[test]
-fn a_disc_without_key_file_or_samples_is_not_asked_about() {
-    for ctx in [
-        GuardCtx {
-            samples: MIN_SAMPLE_UNITS - 1,
-            ..Default::default()
-        },
-        GuardCtx {
-            key_file: b"",
-            ..Default::default()
-        },
-    ] {
-        let src = source_via("nothing-to-ask.test", T_IDLE, || panic!("asked"));
-        assert!(src.get_unit_keys(&ctx).expect("a skip").is_empty());
-        assert_eq!(take_last_decode_reachability(), None);
+fn a_disc_without_enough_samples_is_not_asked_about() {
+    let ctx = GuardCtx {
+        samples: MIN_SAMPLE_UNITS - 1,
+        ..Default::default()
+    };
+    let src = source_via("nothing-to-ask.test", T_IDLE, || panic!("asked"));
+    assert!(src.get_unit_keys(&ctx).expect("a skip").is_empty());
+    assert_eq!(take_last_decode_reachability(), None);
+}
+
+#[test]
+fn a_disc_hash_goes_out_as_40_hex_digits_or_not_at_all() {
+    assert_eq!(
+        protocol_hash(DISC_HASH).as_deref(),
+        Some("422eb0112233445566778899aabbccddeeff0011")
+    );
+    for bad in ["", "0x", "0x422EB", &"g".repeat(40), &"0".repeat(41)] {
+        assert_eq!(protocol_hash(bad), None, "{bad}");
     }
 }
 
@@ -823,20 +843,22 @@ fn ctx_with_mkb(len: usize) -> GuardCtx {
     }
 }
 
-/// What the loopback stub does with its one connection.
+/// What the loopback stub does with the request it is about.
 #[derive(Clone, Copy)]
 enum Stub {
     /// Read the whole request, then answer with this status and [`NO_KEYS`].
     Answer(u16),
     /// Read the whole request, then never answer.
     NeverAnswer,
-    /// Read the request head only, then stop reading.
+    /// The same, for the upload of the MKB.
+    NeverStored,
+    /// Read the head of the MKB's upload only, then stop reading.
     StallUpload,
     /// Answer 200 with a 100-byte body, send 5 bytes of it, then stall.
     StallBody,
     /// Answer 200, then [`NO_KEYS`], then `n` spaces, one per `gap`.
     TrickleBody { n: usize, gap: Duration },
-    /// Read the body `chunk` bytes per `gap`, then answer 200 with [`NO_KEYS`].
+    /// Read the MKB `chunk` bytes per `gap`, then answer 204.
     SlowReader { chunk: usize, gap: Duration },
 }
 
@@ -887,54 +909,146 @@ fn read_body(sock: &mut std::net::TcpStream, mut left: usize, chunk: usize, gap:
     }
 }
 
-/// A one-connection HTTP/1.1 stub on loopback, playing the key service.
+/// A key service on loopback that needs everything for a disc and takes it. `kind` is how it
+/// answers the request for the keys or, for the three that are about an upload, the one that
+/// brings the MKB.
 fn stub_server(kind: Stub) -> SocketAddr {
-    use std::io::Write as _;
     let listener =
         std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind stub listener");
     let addr = listener.local_addr().expect("stub address");
     std::thread::spawn(move || {
-        let Ok((mut sock, _)) = listener.accept() else {
-            return;
-        };
-        let len = read_head(&mut sock);
-        let ok = |code: u16, body_len: usize| {
-            format!("HTTP/1.1 {code} X\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n")
-        };
-        match kind {
-            Stub::Answer(code) => {
-                read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
-                let _ = sock.write_all(format!("{}{NO_KEYS}", ok(code, NO_KEYS.len())).as_bytes());
-            }
-            Stub::NeverAnswer => {
-                read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
-                std::thread::sleep(STUB_HOLD);
-            }
-            Stub::StallUpload => std::thread::sleep(STUB_HOLD),
-            Stub::StallBody => {
-                read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
-                let _ = sock.write_all(format!("{}{{\"keys\"", ok(200, 100)).as_bytes());
-                std::thread::sleep(STUB_HOLD);
-            }
-            Stub::TrickleBody { n, gap } => {
-                read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
-                let head = ok(200, NO_KEYS.len() + n);
-                let _ = sock.write_all(format!("{head}{NO_KEYS}").as_bytes());
-                for _ in 0..n {
-                    std::thread::sleep(gap);
-                    if sock.write_all(b" ").is_err() {
-                        return;
-                    }
-                }
-            }
-            Stub::SlowReader { chunk, gap } => {
-                read_body(&mut sock, len, chunk, gap);
-                let _ = sock.write_all(format!("{}{NO_KEYS}", ok(200, NO_KEYS.len())).as_bytes());
-            }
+        for sock in listener.incoming().flatten() {
+            std::thread::spawn(move || stub_answer(kind, sock));
         }
-        let _ = sock.flush();
     });
     addr
+}
+
+fn stub_answer(kind: Stub, mut sock: std::net::TcpStream) {
+    use std::io::Write as _;
+    let head = read_head_text(&mut sock);
+    let len = body_len(&head);
+    let ok = |code: u16, body_len: usize| {
+        format!("HTTP/1.1 {code} X\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n")
+    };
+    let about_upload = matches!(
+        kind,
+        Stub::StallUpload | Stub::NeverStored | Stub::SlowReader { .. }
+    );
+    let path = head.split(' ').nth(1).unwrap_or_default();
+    if !path.ends_with(if about_upload { "/mkb" } else { "/keys" }) {
+        read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
+        let (code, body) = match head.split(' ').next() {
+            Some("POST") => (
+                200,
+                opened(&["samples", "key_file", "mkb", "volume_id"], &[]),
+            ),
+            Some("PUT") => (204, String::new()),
+            _ => (200, NO_KEYS.to_string()),
+        };
+        let _ = sock.write_all(format!("{}{body}", ok(code, body.len())).as_bytes());
+        return;
+    }
+    match kind {
+        Stub::Answer(code) => {
+            let _ = sock.write_all(format!("{}{NO_KEYS}", ok(code, NO_KEYS.len())).as_bytes());
+        }
+        Stub::NeverAnswer | Stub::NeverStored => {
+            read_body(&mut sock, len, 64 * 1024, Duration::ZERO);
+            std::thread::sleep(STUB_HOLD);
+        }
+        Stub::StallUpload => std::thread::sleep(STUB_HOLD),
+        Stub::StallBody => {
+            let _ = sock.write_all(format!("{}{{\"keys\"", ok(200, 100)).as_bytes());
+            std::thread::sleep(STUB_HOLD);
+        }
+        Stub::TrickleBody { n, gap } => {
+            let head = ok(200, NO_KEYS.len() + n);
+            let _ = sock.write_all(format!("{head}{NO_KEYS}").as_bytes());
+            for _ in 0..n {
+                std::thread::sleep(gap);
+                if sock.write_all(b" ").is_err() {
+                    return;
+                }
+            }
+        }
+        Stub::SlowReader { chunk, gap } => {
+            read_body(&mut sock, len, chunk, gap);
+            let _ = sock.write_all(ok(204, 0).as_bytes());
+        }
+    }
+    let _ = sock.flush();
+}
+
+/// One request as [`key_service`] received it.
+#[derive(Clone)]
+struct Request {
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Request {
+    /// The method and the path, as `PUT /v1/disc/<id>/mkb`.
+    fn asked(&self) -> String {
+        let line = self.head.split(" HTTP/").next().unwrap_or_default();
+        line.replace("/my-keys", "").replace(ID, "<id>")
+    }
+}
+
+type Seen = Arc<Mutex<Vec<Request>>>;
+
+/// A key service on loopback. It keeps each request and gives it the status and body that
+/// `answer` says; status 0 never answers.
+fn key_service(
+    answer: impl Fn(&Request) -> (u16, String) + Send + Sync + 'static,
+) -> (SocketAddr, Seen) {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let (seen, answer) = (Seen::default(), Arc::new(answer));
+    let requests = seen.clone();
+    std::thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let (requests, answer) = (requests.clone(), answer.clone());
+            std::thread::spawn(move || {
+                let head = read_head_text(&mut sock);
+                let mut body = vec![0u8; body_len(&head)];
+                let _ = sock.read_exact(&mut body);
+                let request = Request { head, body };
+                requests.lock().unwrap().push(request.clone());
+                let (status, body) = answer(&request);
+                if status == 0 {
+                    std::thread::sleep(STUB_HOLD);
+                    return;
+                }
+                let length = body.len();
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n\
+                         Connection: close\r\n\r\n{body}"
+                    )
+                    .as_bytes(),
+                );
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// What [`key_service`] was asked, in order.
+fn asked(seen: &Seen) -> Vec<String> {
+    seen.lock().unwrap().iter().map(Request::asked).collect()
+}
+
+/// The id of every disc in these tests.
+const ID: &str = "EXAMPLE0id0EXAMPLE0id0EXAMPLE0id";
+
+/// An answer of a service that has no key, as a 200.
+const NO_KEYS: &str = r#"{"keys":[]}"#;
+
+/// An answer to `POST /v1/disc`.
+fn opened(need: &[&str], later: &[&str]) -> String {
+    serde_json::json!({ "id": ID, "need": need, "later": later }).to_string()
 }
 
 /// Polls `cond` every 10 ms until it holds or `within` passes.
@@ -1176,14 +1290,14 @@ fn await_first_byte_budget_scales_with_body() {
 // at "60 s + body / 256 KiB/s" as `Transport` — not at the bare idle bound.
 #[test]
 fn await_first_byte_budget_expires_without_first_byte() {
-    let mkb = 96 * 1024;
-    // A lower bound on the bytes written: the base64 MKB alone.
-    let floor = first_byte_budget(T_IDLE, (mkb as u64).div_ceil(3) * 4);
+    let mkb = 128 * 1024;
+    // A lower bound on the bytes written: the MKB without the headers.
+    let floor = first_byte_budget(T_IDLE, mkb as u64);
     assert!(
         floor >= T_IDLE + Duration::from_millis(400),
         "the body must matter"
     );
-    let addr = stub_server(Stub::NeverAnswer);
+    let addr = stub_server(Stub::NeverStored);
     let src = source_via("kt7.test", T_IDLE, move || Ok(vec![addr]));
     let t0 = std::time::Instant::now();
     let out = src.query_with(KeyKind::Unit, &ctx_with_mkb(mkb), &Halt::new());
@@ -1270,7 +1384,7 @@ fn stop_mid_flight_returns_within_a_slice() {
             "{host}: a Stop records nothing"
         );
         // The abandoned worker ends at its own T16/T17 bound, which frees its slot.
-        let bound = first_byte_budget(idle, (mkb as u64).div_ceil(3) * 4 + 4096);
+        let bound = first_byte_budget(idle, mkb as u64 + 4096);
         assert!(
             eventually(bound + Duration::from_secs(2), || query_slots_in_flight(
                 host
@@ -1346,14 +1460,14 @@ fn a_stop_during_the_lookup_never_reaches_the_service() {
     );
 }
 
-// A Stop that is already pending costs nothing: no samples gathered, no MKB encoded.
+// A Stop that is already pending costs nothing: nothing of the disc is read.
 #[test]
-fn a_pending_stop_returns_before_the_body_is_built() {
+fn a_pending_stop_returns_before_anything_is_read() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct CountingCtx(AtomicUsize);
     impl ResolveCtx for CountingCtx {
         fn disc_hash(&self) -> &str {
-            "0x422EB"
+            DISC_HASH
         }
         fn title(&self) -> Option<&str> {
             None
@@ -1489,7 +1603,7 @@ fn recording_last_failure_does_not_erase_the_reachability_slot() {
     assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
     assert_eq!(
         take_last_decode_reachability(),
-        Some(DecodeReachability::Status(404)),
+        Some(DecodeReachability::Status(200)),
         "get_unit_keys must leave the slot for a later caller (e.g. the server) to read"
     );
 
@@ -1498,7 +1612,7 @@ fn recording_last_failure_does_not_erase_the_reachability_slot() {
     assert!(src.get_fmts_indexes(&ctx_with_mkb(0)).unwrap().is_empty());
     assert_eq!(
         take_last_decode_reachability(),
-        Some(DecodeReachability::Status(404)),
+        Some(DecodeReachability::Status(200)),
         "get_fmts_indexes must leave the slot too"
     );
 }
@@ -1562,6 +1676,7 @@ fn stop_during_stalled_post_returns_halted_via_ctx_halt() {
         key_file: b"key file",
         mkb: Vec::new(),
         samples: MIN_SAMPLE_UNITS,
+        bdplus: || Ok(Vec::new()),
         halt: Some(halt.clone()),
         progress: None,
     };
@@ -1594,6 +1709,7 @@ fn progress_bumps_during_a_slow_body() {
         key_file: b"key file",
         mkb: Vec::new(),
         samples: MIN_SAMPLE_UNITS,
+        bdplus: || Ok(Vec::new()),
         halt: None,
         progress: Some(progress.clone()),
     };
@@ -1629,6 +1745,7 @@ fn busy_is_held_during_the_call() {
         key_file: b"key file",
         mkb: Vec::new(),
         samples: MIN_SAMPLE_UNITS,
+        bdplus: || Ok(Vec::new()),
         halt: None,
         progress: Some(progress.clone()),
     };
@@ -2006,149 +2123,6 @@ fn the_https_scheme_is_accepted_in_any_case() {
     }
 }
 
-// ── The example requests and answers of `tests/protocol` ───────────────
-
-/// An example for those who write a service. The client is tested with the same file.
-macro_rules! example {
-    ($name:literal) => {
-        include_str!(concat!("../tests/protocol/", $name))
-    };
-}
-
-/// The disc an example request is about.
-struct ExampleDisc {
-    key_file: Vec<u8>,
-    mkb: Vec<u8>,
-    vid: Option<[u8; 16]>,
-    samples: Vec<Vec<u8>>,
-}
-
-impl ExampleDisc {
-    fn of(request: &serde_json::Value) -> Self {
-        let bytes = |v: &serde_json::Value| {
-            let text = v.as_str().expect("Base64 text");
-            let b64 = base64::engine::general_purpose::STANDARD;
-            b64.decode(text).expect("standard Base64")
-        };
-        Self {
-            key_file: bytes(&request["key_file"]),
-            mkb: request.get("mkb").map(bytes).unwrap_or_default(),
-            vid: hex_field(request, "volume_id"),
-            samples: request["samples"]
-                .as_array()
-                .expect("samples")
-                .iter()
-                .map(bytes)
-                .collect(),
-        }
-    }
-}
-
-impl ResolveCtx for ExampleDisc {
-    fn disc_hash(&self) -> &str {
-        ""
-    }
-    fn title(&self) -> Option<&str> {
-        Some("EXAMPLE_DISC")
-    }
-    fn vid(&self) -> Option<libfreemkv::aacs::types::Vid> {
-        self.vid.map(libfreemkv::aacs::types::Vid)
-    }
-    fn mkb(&self) -> Result<&[u8], Error> {
-        Ok(&self.mkb)
-    }
-    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-        Ok(&[])
-    }
-    fn samples(&self, n: usize) -> Result<Vec<Vec<u8>>, Error> {
-        Ok(self.samples.iter().take(n).cloned().collect())
-    }
-    fn unit_key_ro(&self) -> &[u8] {
-        &self.key_file
-    }
-}
-
-// The client sends each example request, understands its answer, and the first key of that
-// answer opens every sample. So the files are right, and a service can be tested with them.
-#[test]
-fn the_client_sends_the_example_requests_and_reads_the_example_answers() {
-    for (kind, host, request, answer) in [
-        (
-            KeyKind::Unit,
-            "example-unit.test",
-            example!("unit-request.json"),
-            example!("unit-answer.json"),
-        ),
-        (
-            KeyKind::Segment,
-            "example-segment.test",
-            example!("segment-request.json"),
-            example!("segment-answer.json"),
-        ),
-    ] {
-        let want: serde_json::Value = serde_json::from_str(request).expect("JSON");
-        let disc = ExampleDisc::of(&want);
-        assert_eq!(disc.samples.len(), MIN_SAMPLE_UNITS);
-
-        let (addr, seen) = scripted_service(vec![(200, answer)]);
-        let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-        let keys = match kind {
-            KeyKind::Unit => src.get_unit_keys(&disc),
-            KeyKind::Segment => src.get_fmts_indexes(&disc),
-        }
-        .expect("keys");
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert!(
-            seen[0]
-                .head
-                .starts_with("POST /my-keys/v1/keys HTTP/1.1\r\n"),
-            "{}",
-            seen[0].head
-        );
-        let sent: serde_json::Value = serde_json::from_str(&seen[0].body).expect("JSON");
-        assert!(sent == want, "the {} request differs", kind.name());
-
-        assert_eq!(keys.iter().map(|k| k.idx).collect::<Vec<_>>(), [0, 1]);
-        for sample in &disc.samples {
-            let opened = |key: &[u8; 16]| {
-                let mut unit = sample.clone();
-                libfreemkv::test_util::decrypt_unit(&mut unit, key);
-                unit.chunks(192).all(|packet| packet[4] == 0x47)
-            };
-            assert_eq!(sample.len(), 6144);
-            assert!(opened(&keys[0].key) && !opened(&keys[1].key));
-        }
-    }
-}
-
-#[test]
-fn the_client_reads_the_example_host_certificate() {
-    let sent = Ok(reply(200, example!("host-cert-answer.json")));
-    let cert = interpret_host_cert(sent).expect("an answer");
-    assert_eq!(cert.expect("a certificate").certificate[..4], [2, 0, 0, 92]);
-}
-
-// At most 64 samples go out, and what was not read is left out of the request.
-#[test]
-fn a_request_has_64_samples_at_most_and_no_field_for_what_is_missing() {
-    let (addr, seen) = scripted_service(vec![(200, NO_KEYS)]);
-    let src = source_via("fields.test", T_IDLE, move || Ok(vec![addr]));
-    let disc = ExampleDisc {
-        key_file: b"key file".to_vec(),
-        mkb: Vec::new(),
-        vid: None,
-        samples: vec![vec![0xc0; 16]; 70],
-    };
-    assert!(src.get_unit_keys(&disc).unwrap().is_empty());
-    let sent: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
-    let mut fields: Vec<_> = sent.as_object().unwrap().keys().collect();
-    fields.sort();
-    assert_eq!(fields, ["key_file", "samples", "type"]);
-    assert_eq!(sent["samples"].as_array().unwrap().len(), 64);
-}
-
 // A lookup thread that never starts drops its closure, which must free the host's slot.
 #[test]
 fn a_lookup_that_never_runs_frees_its_slot() {
@@ -2195,178 +2169,7 @@ fn the_logged_address_kinds_tell_a_local_filter_from_the_internet() {
     assert_eq!(kinds(&[]), "");
 }
 
-// ── A 404 to a key request: the status says whether the token is good ──
-
-/// One request as a stub received it.
-struct Request {
-    head: String,
-    body: String,
-}
-
-/// An answer of a service that has no key, as a 200.
-const NO_KEYS: &str = r#"{"keys":[]}"#;
-
-/// A key service answering one request per connection with the next of `answers` (status 0:
-/// never answers). It keeps each request; once the list is used up it refuses connections.
-fn scripted_service(answers: Vec<(u16, &'static str)>) -> (SocketAddr, Arc<Mutex<Vec<Request>>>) {
-    use std::io::Write as _;
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-    let addr = listener.local_addr().expect("address");
-    let seen: Arc<Mutex<Vec<Request>>> = Arc::default();
-    let requests = seen.clone();
-    std::thread::spawn(move || {
-        for (status, answer) in answers {
-            let Ok((mut sock, _)) = listener.accept() else {
-                return;
-            };
-            let head = read_head_text(&mut sock);
-            let mut body = vec![0u8; body_len(&head)];
-            let _ = sock.read_exact(&mut body);
-            requests.lock().unwrap().push(Request {
-                head,
-                body: String::from_utf8_lossy(&body).into_owned(),
-            });
-            if status == 0 {
-                std::thread::sleep(STUB_HOLD);
-                return;
-            }
-            let _ = sock.write_all(
-                format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                    answer.len()
-                )
-                .as_bytes(),
-            );
-            let _ = sock.flush();
-        }
-    });
-    (addr, seen)
-}
-
-/// [`scripted_service`] with no body in any answer.
-fn bare_service(statuses: &[u16]) -> (SocketAddr, Arc<Mutex<Vec<Request>>>) {
-    scripted_service(statuses.iter().map(|&s| (s, "")).collect())
-}
-
-/// The method and path of a request.
-fn asked(r: &Request) -> &str {
-    r.head.split(" HTTP/").next().unwrap_or_default()
-}
-
-#[test]
-fn the_status_is_asked_once_per_source_and_only_after_a_404() {
-    let (addr, seen) = scripted_service(vec![(200, NO_KEYS), (404, ""), (204, ""), (404, "")]);
-    let src = source_via("tok404a.test", T_IDLE, move || Ok(vec![addr]));
-    for status in [200, 404, 404] {
-        assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
-        assert_eq!(
-            take_last_decode_reachability(),
-            Some(DecodeReachability::Status(status))
-        );
-    }
-    let seen = seen.lock().unwrap();
-    let key_request = "POST /my-keys/v1/keys";
-    assert_eq!(
-        seen.iter().map(asked).collect::<Vec<_>>(),
-        [
-            key_request,
-            key_request,
-            "GET /my-keys/v1/status",
-            key_request
-        ]
-    );
-}
-
-// Whatever becomes of it, the answer stays the "no" the service gave.
-#[test]
-fn a_status_that_does_not_confirm_the_token_keeps_the_miss() {
-    for (host, statuses) in [
-        ("tok404b.test", &[404, 404][..]),
-        ("tok404c.test", &[404, 401]),
-        ("tok404d.test", &[404, 503]),
-        // No second connection: the status request fails to connect.
-        ("tok404e.test", &[404]),
-    ] {
-        let (addr, seen) = bare_service(statuses);
-        let resolves = Arc::new(AtomicUsize::new(0));
-        let count = resolves.clone();
-        let src = source_via(host, T_IDLE, move || {
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![addr])
-        });
-        let keys = src.get_unit_keys(&ctx_with_mkb(0));
-        assert!(keys.expect("still a miss").is_empty(), "{host}");
-        assert_eq!(resolves.load(Ordering::SeqCst), 2, "{host}: it was asked");
-        assert_eq!(seen.lock().unwrap().len(), statuses.len(), "{host}");
-        assert!(!src.last_failure_was_transport(), "{host}");
-        assert_eq!(
-            take_last_decode_reachability(),
-            Some(DecodeReachability::Status(404)),
-            "{host}"
-        );
-    }
-}
-
-#[test]
-fn a_stop_during_the_connection_test_is_a_stop() {
-    let (addr, seen) = bare_service(&[404, 0]);
-    let src = source_via("tok404s.test", T_STOP_IDLE, move || Ok(vec![addr]));
-    let halt = Halt::new();
-    let canceller = {
-        let (halt, seen) = (halt.clone(), seen.clone());
-        std::thread::spawn(move || {
-            eventually(Duration::from_secs(1), || seen.lock().unwrap().len() == 2);
-            halt.cancel();
-        })
-    };
-    let out = src.query_with(KeyKind::Unit, &ctx_with_mkb(0), &halt);
-    canceller.join().expect("canceller");
-    assert_eq!(
-        out.expect_err("stopped, not a miss").code(),
-        libfreemkv::error::E_HALTED
-    );
-}
-
-// ── The headers as sent, and what the log says of a rejected token ─────
-
-#[test]
-fn every_request_carries_the_token_and_only_a_key_request_a_body() {
-    let (addr, seen) = bare_service(&[404, 204, 204]);
-    let src = source_via("headers.test", T_IDLE, move || Ok(vec![addr]));
-    assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
-    assert_eq!(
-        src.test_connection().unwrap(),
-        KeyserverAnswer::TokenAccepted
-    );
-    assert_eq!(
-        take_last_decode_reachability(),
-        Some(DecodeReachability::Status(204))
-    );
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 3);
-    for r in seen.iter() {
-        let sent = |name| header_values(&r.head, name);
-        assert_eq!(sent("authorization"), ["Bearer s3cr3t"], "{}", r.head);
-        if asked(r).starts_with("POST") {
-            assert_eq!(sent("content-type"), ["application/json"]);
-        } else {
-            assert!(r.body.is_empty() && sent("content-type").is_empty());
-        }
-    }
-}
-
-#[test]
-fn without_a_token_no_authorization_header_is_sent() {
-    let (addr, seen) = scripted_service(vec![(200, NO_KEYS)]);
-    let mut src = source_via("no-token.test", T_IDLE, move || Ok(vec![addr]));
-    src.secret = String::new();
-    assert!(src.get_unit_keys(&ctx_with_mkb(0)).unwrap().is_empty());
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert!(header_values(&seen[0].head, "authorization").is_empty());
-}
-
-// Collects every event's fields, so a test can read what a log line says.
+// Collects every event's level and fields, so a test can read what a log line says.
 struct LogCapture(Arc<Mutex<String>>);
 
 struct LogFields<'a>(&'a mut String);
@@ -2388,49 +2191,11 @@ impl tracing::Subscriber for LogCapture {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
         let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        log.push_str(&format!("\n{} ", event.metadata().level()));
         event.record(&mut LogFields(&mut log));
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
-}
-
-// What a key request answered with `statuses` logs. It runs here, not on a worker: the
-// subscriber is this thread's.
-fn key_request_log(host: &str, statuses: &[u16]) -> String {
-    let (addr, _seen) = bare_service(statuses);
-    let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-    let job = KeyJob {
-        endpoint: src.endpoint(),
-        kind: KeyKind::Unit,
-        body: "{}".into(),
-        halt: Halt::new(),
-        progress: None,
-        token_checked: src.token_checked.clone(),
-    };
-    let log = Arc::new(Mutex::new(String::new()));
-    // A second live dispatcher keeps tracing from caching another test thread's "no one
-    // is listening" for the callsite.
-    let _other = tracing::Dispatch::new(LogCapture(Arc::default()));
-    let (answer, reachability) =
-        tracing::subscriber::with_default(LogCapture(log.clone()), || job.run());
-    assert!(answer.expect("still a miss").is_empty(), "{host}");
-    assert_eq!(reachability, Some(DecodeReachability::Status(404)));
-    log.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-// A 404 alone sent users to look for a missing key when it was the token.
-#[test]
-fn the_log_says_whether_the_token_may_be_why_there_is_no_key() {
-    for (host, statuses, want) in [
-        ("toklog204.test", [404, 204], "accepts the token"),
-        ("toklog404.test", [404, 404], "did not accept the token"),
-        ("toklog401.test", [404, 401], "did not accept the token"),
-        ("toklog503.test", [404, 503], "could not be tested"),
-    ] {
-        let log = key_request_log(host, &statuses);
-        assert!(log.contains(want), "{host}: {log}");
-        assert!(!log.contains("s3cr3t"), "{host}: the token is in the log");
-    }
 }
 
 // ── Compressed answers and faults of the secure connection ─────────────
@@ -2509,9 +2274,15 @@ fn a_damaged_compressed_answer_is_told_apart_from_a_cut_one() {
         reply.extend_from_slice(&sent);
         let addr = raw_reply_stub(reply);
         let src = source_via(host, T_IDLE, move || Ok(vec![addr]));
-        let got = src.get_unit_keys(&ctx_with_mkb(0));
-        assert_eq!(got.map(|k| k.len()).map_err(|e| e.code()), want, "{host}");
-        assert_eq!(src.last_failure_was_transport(), transport, "{host}");
+        let got = ask_keys(&src.endpoint(), KeyKind::Unit, ID, &Halt::new());
+        let reach = got.as_ref().err().and_then(|(_, reach)| *reach);
+        let keys = got.map(|answer| match answer {
+            Keys::Given(keys) => keys.len(),
+            Keys::Missing(_) => 0,
+        });
+        assert_eq!(keys.map_err(|(e, _)| e.code()), want, "{host}");
+        let cut = reach == Some(DecodeReachability::Transport);
+        assert_eq!(cut, transport, "{host}");
     }
 }
 
@@ -3090,7 +2861,8 @@ fn the_log_holds_no_certificate_key_or_token() {
     let down = cert_source("hc-log-down.test", T_IDLE, move || Ok(vec![refused]));
     let down = down.endpoint();
     let log = Arc::new(Mutex::new(String::new()));
-    // As in `key_request_log`: a second live dispatcher keeps the callsites enabled.
+    // A second live dispatcher keeps tracing from caching another test thread's "no one
+    // is listening" for the callsite.
     let _other = tracing::Dispatch::new(LogCapture(Arc::default()));
     tracing::subscriber::with_default(LogCapture(log.clone()), || {
         for _ in 1..requests {

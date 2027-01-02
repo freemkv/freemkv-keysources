@@ -353,7 +353,6 @@ dependencies = [
 name = "freemkv-keysources"
 version = "1.8.15"
 dependencies = [
- "base64",
  "flate2",
  "libfreemkv",
  "serde_json",
