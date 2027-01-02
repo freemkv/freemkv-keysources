@@ -421,6 +421,8 @@ fn a_404_is_a_miss_and_every_other_refusal_a_failure_with_its_own_action() {
             (401, c::E_KEY_SERVICE_UNAUTHORIZED),
             (403, c::E_KEY_SERVICE_UNAUTHORIZED),
             (429, c::E_KEY_SERVICE_RATE_LIMITED),
+            (408, c::E_KEY_SERVICE_SERVER_ERROR),
+            (425, c::E_KEY_SERVICE_SERVER_ERROR),
             (500, c::E_KEY_SERVICE_SERVER_ERROR),
             (502, c::E_KEY_SERVICE_SERVER_ERROR),
             (599, c::E_KEY_SERVICE_SERVER_ERROR),
@@ -2734,7 +2736,7 @@ fn a_new_token_asks_again() {
 // A fault of the service's own, or silence: the next scan asks once more, then no scan does.
 #[test]
 fn no_answer_allows_one_more_request_by_the_next_scan() {
-    for status in [0u16, 500, 502, 503] {
+    for status in [0u16, 408, 425, 500, 502, 503] {
         let (addr, seen) = cert_service(Duration::ZERO, vec![bare(status)]);
         let host = format!("hc-retry-{status}.test");
         let src = cert_source(&host, T_IDLE, move || Ok(vec![addr]));

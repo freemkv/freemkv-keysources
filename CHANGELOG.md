@@ -12,7 +12,7 @@
 - **`OnlineSource` speaks version 1 of the key service protocol, and no other.** The configured URL is the base address of the service. One that ends in `/decode`, as before, works on without a change; one with a `?` or `#` is refused.
 - A key service may answer with Unit Keys only. A VUK in the local `keydb.cfg` still works.
 - The title of the disc is no longer sent to the key service.
-- HTTP 408, 422 and 425 from a key service now mean that the URL is wrong (E7041).
+- HTTP 422 from a key service now means that the URL is wrong (E7041).
 
 ### Fixed
 

@@ -1328,12 +1328,12 @@ pub fn set_last_decode_reachability(outcome: Option<DecodeReachability>) {
 }
 
 // The operator action an HTTP status implies, as PROTOCOL.md lists them: 401/403 fix the token,
-// 429 back off, 5xx wait, any other check the URL. None is "no key".
+// 429 back off, 408/425/5xx wait, any other check the URL. None is "no key".
 fn classify_http_status(code: u16) -> Error {
     match code {
         401 | 403 => Error::KeyServiceUnauthorized,
         429 => Error::KeyServiceRateLimited,
-        500..=599 => Error::KeyServiceServerError,
+        408 | 425 | 500..=599 => Error::KeyServiceServerError,
         _ => Error::KeyServiceBadReply,
     }
 }

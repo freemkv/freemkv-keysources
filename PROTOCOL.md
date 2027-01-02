@@ -36,7 +36,7 @@ that the token is good and the disc has no key, and anything else that the token
 |---|---|
 | 401, 403 | The token is not accepted, for a service that wants to say so |
 | 429 | Too many requests |
-| 5xx | The service has a fault |
+| 408, 425, 5xx | The service has a fault, which may pass |
 | Anything else | The address is wrong |
 
 ## `POST /v1/keys`
@@ -92,8 +92,8 @@ Some drives open a disc only for a host certificate. The client asks only when i
 
 `certificate` is an AACS 1.0 host certificate of 92 bytes, and `private_key` its key of 20
 bytes. The answer is at most 4 KiB. A scan waits up to 15 seconds and then goes on without one.
-The client keeps the answer, a 404 too, for the rest of the UTC day. After a 5xx or no answer at all
-it asks once more, for the next scan that needs one.
+The client keeps the answer, a 404 too, for the rest of the UTC day. After a
+408, a 425, a 5xx or no answer at all it asks once more, for the next scan that needs one.
 
 ## Limits
 
