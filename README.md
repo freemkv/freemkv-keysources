@@ -14,6 +14,9 @@ derives the keys.
   without an entry it tries the processing and device keys of the file. It can also save and
   update the file from a downloaded `.zip` or `.gz`. `KeydbSource::shared(path)` gives every
   caller in a process one cached index of the file.
+- `KeyFiles` is for a program that works out the keys of a disc itself, as libaacs does. It
+  reads several key files as one and gives the keys that can be the disc's one after the
+  other (`Candidates`), and the host certificates. It is no `KeySource`: these keys never go to a key service.
 - `OnlineSource` asks a remote key service over HTTPS for the keys of a disc, and for
   the host certificate that some drives need. Any service that follows
   [PROTOCOL.md](PROTOCOL.md) will do; `tests/protocol` has examples to test one with, and

@@ -1,11 +1,10 @@
 //! `keydb.cfg` key source (source #1).
 //!
 //! Parses a local `keydb.cfg`, looks the disc up by hash, and derives the disc's terminal
-//! **Unit Keys** by composing the `derive` functions of the crate `aacs`, never
-//! re-implementing AES. The path mirrors the OLD candidate order EXACTLY, cheapest-first:
-//! per-disc Unit Keys, then VUK, then a Media Key (stored / PK pool / DK pool) via
-//! `derive_vuk`.
+//! **Unit Keys** by the steps of [`Candidates`], cheapest-first: per-disc Unit Keys, then VUK,
+//! then a Media Key (stored / PK pool / DK pool).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,13 +12,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
 use std::time::{Duration, SystemTime};
 
-use crate::aacs::derive::{
-    decrypt_unit_key, derive_media_key_from_dk, derive_media_key_from_pk, derive_vuk,
-};
-use crate::aacs::types::{DeviceKey, HostCert, UnitKey, Vid};
+use crate::aacs::types::{HostCert, UnitKey};
+use crate::candidates::{Candidate, Candidates, Keys, Missing, Origin};
 use crate::halt::{self, WAIT_SLICE};
 use crate::keydb_format::{
-    DiscEntry, KeyDb, MAX_KEYDB_BYTES, ParseStats, is_parseable_entry_line, rank_host_certs,
+    DiscEntry, KeyDb, KeydbHostCert, MAX_KEYDB_BYTES, ParseStats, is_parseable_entry_line,
+    rank_host_certs,
 };
 use crate::keydb_index::{KeydbIndex, Lookup};
 use crate::source::{Halt, KeySource, MatchedEntry, Miss, ResolveCtx, UnitKeyResolution};
@@ -204,9 +202,35 @@ impl StreamOutcome {
 }
 
 // What a lookup read: a pipe's whole parse, or the file's index and the disc's row.
-enum KeydbRead {
+pub(crate) enum KeydbRead {
     Stream(Arc<KeyDb>),
     File(Arc<KeydbIndex>, Option<Box<DiscEntry>>),
+}
+
+impl KeydbRead {
+    /// The keys for the disc with `hash`, for which it was read.
+    pub(crate) fn keys(&self, hash: &str) -> Keys<'_> {
+        let (entry, processing_keys, device_keys) = match self {
+            KeydbRead::Stream(db) => (db.find_disc(hash), &db.processing_keys, &db.device_keys),
+            KeydbRead::File(index, entry) => (
+                entry.as_deref(),
+                &index.keys.processing_keys,
+                &index.keys.device_keys,
+            ),
+        };
+        Keys {
+            entry: entry.map(Cow::Borrowed),
+            processing_keys: processing_keys.into(),
+            device_keys: device_keys.into(),
+        }
+    }
+
+    fn entries(&self) -> usize {
+        match self {
+            KeydbRead::Stream(db) => db.disc_entries.len(),
+            KeydbRead::File(index, _) => index.entries(),
+        }
+    }
 }
 
 /// A [`KeySource`] backed by a local `keydb.cfg` file.
@@ -452,10 +476,10 @@ impl KeydbSource {
         }
     }
 
-    // Resolve `ctx` against the keydb file (see `resolve_entry`).
-    fn resolve_indexed(&self, ctx: &dyn ResolveCtx) -> std::io::Result<UnitKeyResolution> {
+    /// Read what the keydb has for the disc of `ctx`.
+    pub(crate) fn read_for(&self, ctx: &dyn ResolveCtx) -> std::io::Result<KeydbRead> {
         let hash = ctx.disc_hash().to_string();
-        let read = self.stoppable(ctx.halt(), move |source, halt| {
+        self.stoppable(ctx.halt(), move |source, halt| {
             Ok(match source.stream_db(halt)? {
                 Some(db) => KeydbRead::Stream(db),
                 None => {
@@ -463,17 +487,26 @@ impl KeydbSource {
                     KeydbRead::File(index, entry.map(Box::new))
                 }
             })
-        })?;
-        Ok(match read {
-            KeydbRead::Stream(db) => Self::resolve_from(&db, ctx),
-            KeydbRead::File(index, entry) => Self::resolve_entry(
-                entry.as_deref(),
-                index.entries(),
-                &index.keys.processing_keys,
-                &index.keys.device_keys,
-                ctx,
-            ),
         })
+    }
+
+    /// The host certificates of the keydb, in the order of the file.
+    pub(crate) fn read_host_certs(
+        &self,
+        halt: Option<&Halt>,
+    ) -> std::io::Result<Vec<KeydbHostCert>> {
+        self.stoppable(halt, |source, halt| {
+            Ok(match source.stream_db(halt)? {
+                Some(db) => db.host_certs.clone(),
+                None => source.cached_index()?.0.keys.host_certs.clone(),
+            })
+        })
+    }
+
+    /// `read`, with `None` for a keydb that is not there.
+    pub(crate) fn verdict<T>(&self, read: std::io::Result<T>) -> Result<Option<T>, Error> {
+        read.map(Some)
+            .or_else(|e| self.load_failure(&e).map_or(Ok(None), Err))
     }
 
     /// Drop the cached parse or kept stream, and the shared source's for the same path when
@@ -590,138 +623,88 @@ impl KeydbSource {
         Ok(self.write(&bytes)?)
     }
 
-    // `resolve_entry` over a whole parsed `KeyDb` (a streamed keydb, and the unit tests).
-    fn resolve_from(db: &KeyDb, ctx: &dyn ResolveCtx) -> UnitKeyResolution {
-        Self::resolve_entry(
-            db.find_disc(ctx.disc_hash()),
-            db.disc_entries.len(),
-            &db.processing_keys,
-            &db.device_keys,
-            ctx,
-        )
-    }
-
-    // The keys, whether the disc matched, and why none derived. Pure (no I/O): `entry` is the
-    // disc's row. Without one the PK/DK pools can still open the disc's MKB, which itself tells a
-    // right Media Key from a wrong one.
-    fn resolve_entry(
-        entry: Option<&DiscEntry>,
-        entries_loaded: usize,
-        processing_keys: &[[u8; 16]],
-        device_keys: &[DeviceKey],
-        ctx: &dyn ResolveCtx,
-    ) -> UnitKeyResolution {
-        let matched = entry.is_some();
-        let unlisted = DiscEntry::default();
-        let entry = entry.unwrap_or(&unlisted);
-
-        // UNION every source of terminal keys, then dedup — never first-hit, since a stored
-        // `unit_keys` list can be PARTIAL while the VUK boils every declared unit.
-        let mut keys: Vec<UnitKey> = Vec::new();
-
-        // An HD DVD row numbers its keys by VTKF slot, while `UnitKey::idx` is the position
-        // among the filled slots. A row naming an empty slot is not numbered that way.
-        let slots: Vec<u32> = crate::aacs::inf::parse_vtkf(ctx.unit_key_ro())
-            .map(|f| f.encrypted_keys.iter().map(|k| k.0).collect())
-            .unwrap_or_default();
-        let position = |num: u32| slots.iter().position(|s| *s == num);
-        // Title keys (`T`) are for an HD DVD only.
-        let title_keys: &[_] = if slots.is_empty() {
-            &[]
-        } else {
-            &entry.title_keys
-        };
-
-        // 1. Terminal Unit Keys stored in the entry — directly usable, no
-        //    derivation. BD/UHD: the keydb's CPS numbering (idx = num - 1).
-        for stored in [&entry.unit_keys[..], title_keys] {
-            let by_slot = stored
-                .iter()
-                .all(|(num, _)| *num == 0 || position(*num).is_some());
-            for (num, key) in stored {
-                // A valid CPS unit number is >= 1; num 0 would collide with unit 1
-                // at idx 0 (num - 1), so skip it rather than mis-map two units.
-                if *num == 0 {
-                    continue;
-                }
-                let idx = match position(*num) {
-                    Some(p) if by_slot => p as u32,
-                    _ => num - 1,
-                };
-                keys.push(UnitKey::new(idx, *key));
-            }
-        }
-
-        // The disc's encrypted title keys (from Unit_Key_RO.inf). Empty when
-        // the scan captured none, in which case only the stored list (1)
-        // contributes.
+    // The keys, whether the disc matched, and why there are none. No I/O. Without a row for the
+    // disc the PK/DK pools can still open its MKB.
+    fn resolve(read: &KeydbRead, ctx: &dyn ResolveCtx) -> UnitKeyResolution {
+        let found = read.keys(ctx.disc_hash());
         let enc_title_keys = ctx.enc_title_keys();
-        let vid = ctx.vid().or_else(|| entry.vid.map(Vid));
-
-        // Why the derivation could not finish. `None` when it did, or when there was nothing to try.
-        let mut miss = None;
-
-        if !enc_title_keys.is_empty() {
-            let mut boil = |vuk: &[u8; 16]| keys.extend(uks_from_vuk(vuk, enc_title_keys));
-            if let Some(vuk) = entry.vuk {
-                boil(&vuk);
-                // A stored VUK can be wrong and nothing here can tell, so the stored Media
-                // Key's follows it (two AES steps). The PK and DK pools' MKB walk does not.
-                if let (Some(mk), Some(vid)) = (entry.media_key, vid) {
-                    boil(&derive_vuk(&mk, &vid.0));
-                }
-            } else {
-                let mkb = ctx.mkb();
-                // The DK pool is the real Subset-Difference MKB walk.
-                let mk = entry
-                    .media_key
-                    .or_else(|| derive_media_key_from_pk(mkb, processing_keys))
-                    .or_else(|| derive_media_key_from_dk(mkb, device_keys));
-                match (mk, vid) {
-                    (Some(mk), Some(vid)) => boil(&derive_vuk(&mk, &vid.0)),
-                    // De-conflate the two reasons so the trace can say WHICH.
-                    (Some(_), None) => miss = Some(Miss::NoVid),
-                    (None, _) => miss = Some(Miss::NoDerivableKey),
-                }
-            }
-        }
-
-        // Unique by key value, first occurrence wins (stored numbering kept).
-        let mut seen = std::collections::HashSet::new();
-        keys.retain(|u| seen.insert(u.key));
-
         // Booleans-and-lengths shape of the matched entry, for the app to log —
         // answers "what did the matched entry actually carry?" (issue #46).
-        let shape = MatchedEntry {
+        let matched_entry = found.entry.as_deref().map(|entry| MatchedEntry {
             has_vuk: entry.vuk.is_some(),
             has_unit_keys: !entry.unit_keys.is_empty(),
             unit_keys_len: entry.unit_keys.len(),
             has_media_key: entry.media_key.is_some(),
             has_keydb_vid: entry.vid.is_some(),
             enc_title_keys_len: enc_title_keys.len(),
-            vid_available: vid.is_some(),
+            vid_available: ctx.vid().is_some() || entry.vid.is_some(),
+        });
+        let matched = matched_entry.is_some();
+
+        // UNION every source of terminal keys, then dedup — never first-hit, since a stored
+        // `unit_keys` list can be PARTIAL while the VUK boils every declared unit.
+        let mut keys: Vec<UnitKey> = Vec::new();
+        let mut candidates = Candidates::entry_first(found, ctx);
+        // No error: everything is read.
+        for candidate in candidates.by_ref().flatten() {
+            if candidate.from == Origin::EntryKeys {
+                keys.extend(stored_keys(&candidate, ctx.unit_key_ro()));
+            } else {
+                let units = candidate.unit_keys.iter();
+                keys.extend(units.map(|(number, key)| UnitKey::new(number - 1, *key)));
+            }
+        }
+        // Unique by key value, first occurrence wins (stored numbering kept).
+        let mut seen = std::collections::HashSet::new();
+        keys.retain(|u| seen.insert(u.key));
+
+        // KU J23: `NoVid` stays beside partial keys (the VID would derive the rest). So does it
+        // for a disc without a row; that nothing opens its MKB is no news.
+        let miss = match candidates.missing() {
+            Some(Missing::VolumeId) => Some(Miss::NoVid),
+            Some(_) if matched && keys.is_empty() => Some(Miss::NoDerivableKey),
+            _ => None,
         };
-
-        // KU J23: `NoVid` stays beside partial keys (the VID would derive the rest).
-        // So does it for a disc without a row; that nothing opens its MKB is no news.
-        let miss = miss.filter(|&m| m == Miss::NoVid || matched && keys.is_empty());
-
         UnitKeyResolution {
             keys,
             matched,
             miss,
-            matched_entry: matched.then_some(shape),
-            store_entries: Some(entries_loaded),
+            matched_entry,
+            store_entries: Some(read.entries()),
         }
     }
 }
 
-// VUK -> the disc's terminal Unit Keys, by position.
-fn uks_from_vuk(vuk: &[u8; 16], enc_title_keys: &[[u8; 16]]) -> Vec<UnitKey> {
-    (0..)
-        .zip(enc_title_keys)
-        .map(|(i, enc)| UnitKey::new(i, decrypt_unit_key(vuk, enc)))
-        .collect()
+// The Unit Keys stored in the entry: directly usable, no derivation. BD/UHD: the keydb's CPS
+// numbering (idx = num - 1).
+fn stored_keys(entry: &Candidate, unit_key_ro: &[u8]) -> Vec<UnitKey> {
+    // An HD DVD row numbers its keys by VTKF slot, while `UnitKey::idx` is the position
+    // among the filled slots. A row naming an empty slot is not numbered that way.
+    let slots: Vec<u32> = crate::aacs::inf::parse_vtkf(unit_key_ro)
+        .map(|f| f.encrypted_keys.iter().map(|k| k.0).collect())
+        .unwrap_or_default();
+    let position = |num: u32| slots.iter().position(|s| *s == num);
+    // Title keys (`T`) are for an HD DVD only.
+    let title_keys: &[_] = if slots.is_empty() {
+        &[]
+    } else {
+        &entry.title_keys
+    };
+    let mut keys = Vec::new();
+    for stored in [&entry.unit_keys[..], title_keys] {
+        // A valid CPS unit number is >= 1; num 0 would collide with unit 1
+        // at idx 0 (num - 1), so skip it rather than mis-map two units.
+        let stored = stored.iter().filter(|(num, _)| *num != 0);
+        let by_slot = stored.clone().all(|(num, _)| position(*num).is_some());
+        keys.extend(stored.map(|(num, key)| {
+            let idx = match position(*num) {
+                Some(p) if by_slot => p as u32,
+                _ => num - 1,
+            };
+            UnitKey::new(idx, *key)
+        }));
+    }
+    keys
 }
 
 /// Read a decompressed stream into a `String` with a hard size ceiling.
@@ -916,27 +899,18 @@ impl KeySource for KeydbSource {
     // disc MATCHED, why nothing derived on a keyless match, and the matched
     // entry's shape to log — so a matched-no-key disc is not a mute "no entry".
     fn resolve_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<UnitKeyResolution, Error> {
-        self.resolve_indexed(ctx)
-            .or_else(|e| match self.load_failure(&e) {
-                None => Ok(UnitKeyResolution::default()),
-                Some(err) => Err(err),
-            })
+        let read = self.verdict(self.read_for(ctx))?;
+        Ok(read.map_or_else(UnitKeyResolution::default, |read| Self::resolve(&read, ctx)))
     }
 
     // Every host cert in the keydb, best first; a Stop ends the wait for the file as `Halted`.
     // A keydb that cannot be used is logged, never invisible, and yields no certificate; only a
     // Stop is an error.
     fn host_certs(&self, halt: Option<&Halt>) -> Result<Vec<HostCert>, Error> {
-        let certs = self.stoppable(halt, |source, halt| {
-            Ok(match source.stream_db(halt)? {
-                Some(db) => rank_host_certs(&db.host_certs),
-                None => rank_host_certs(&source.cached_index()?.0.keys.host_certs),
-            })
-        });
-        certs.or_else(|e| match self.load_failure(&e) {
-            Some(Error::Halted) => Err(Error::Halted),
-            _ => Ok(Vec::new()),
-        })
+        match self.verdict(self.read_host_certs(halt)) {
+            Err(Error::Halted) => Err(Error::Halted),
+            certs => Ok(rank_host_certs(&certs.ok().flatten().unwrap_or_default())),
+        }
     }
 
     // Keyed by disc hash, not by samples: asked once per resolve, not per

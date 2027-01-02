@@ -314,8 +314,9 @@ fn global_row(line: &str) -> Option<GlobalRow> {
         .find_map(|(name, row)| is(name).then_some(row))
 }
 
-/// Whether the row of `line` goes on in the next line: a backslash is its last character. A
-/// comment ends with its line.
+/// Whether the row that starts with `line` goes on in the next line: a backslash is its last
+/// character. A comment ends with its line. A row that was joined goes on by its last character
+/// alone: to look at its start again after each line is slow on a file of nothing else.
 pub(crate) fn goes_on(line: &str) -> bool {
     line.ends_with('\\') && !line.trim_start().starts_with([';', '#'])
 }
@@ -685,12 +686,15 @@ pub(crate) fn stored_hash(disc_hash: &str) -> String {
 
 /// Every host cert, best first, with no disc input: certs with no `Revoked in MKBv<N>` note in
 /// file order, then revoked ones by latest revocation (a later one is the better bet without
-/// knowing the disc's generation).
+/// knowing the disc's generation). Among equals those that can undo bus encryption come first:
+/// a drive that encrypts wants one, and every other drive takes it too.
 pub(crate) fn rank_host_certs(certs: &[KeydbHostCert]) -> Vec<HostCert> {
     let mut ranked: Vec<&KeydbHostCert> = certs.iter().collect();
     ranked.sort_by_key(|hc| {
         let r = hc.revoked_at_mkb;
-        (r.is_some(), std::cmp::Reverse(r))
+        let flags = hc.cert.certificate.get(1);
+        let plain_bus = flags.is_none_or(|flags| flags & 1 == 0);
+        (r.is_some(), std::cmp::Reverse(r), plain_bus)
     });
     ranked.into_iter().map(|hc| hc.cert.clone()).collect()
 }
@@ -760,11 +764,13 @@ impl KeyDb {
         let mut lines = data.lines().peekable();
         while let Some(line) = lines.next() {
             let mut row = Cow::Borrowed(line);
-            while goes_on(&row)
-                && let Some(next) = lines.peek()
-                && join(row.to_mut(), next)
-            {
-                lines.next();
+            if goes_on(line) {
+                while row.ends_with('\\')
+                    && let Some(next) = lines.peek()
+                    && join(row.to_mut(), next)
+                {
+                    lines.next();
+                }
             }
             let Some(line) = dispatch_line(&row, &mut keys, &mut stats) else {
                 continue;

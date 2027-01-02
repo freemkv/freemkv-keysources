@@ -126,7 +126,7 @@ impl KeydbIndex {
             let line = line_text(&raw, start == 0);
             if let Some((mut row, at)) = open.take() {
                 let joined = join(&mut row, line);
-                if joined && goes_on(&row) {
+                if joined && row.ends_with('\\') {
                     open = Some((row, at));
                     continue;
                 }
@@ -210,7 +210,7 @@ fn read_entry(file: &File, offset: u32) -> std::io::Result<Option<DiscEntry>> {
     let mut buf = Vec::new();
     reader.read_until(b'\n', &mut buf)?;
     let mut row = line_text(&text(&buf), offset == 0).to_string();
-    while goes_on(&row) {
+    while row.ends_with('\\') {
         buf.clear();
         if reader.read_until(b'\n', &mut buf)? == 0
             || !join(&mut row, line_text(&text(&buf), false))
