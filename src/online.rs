@@ -1,16 +1,15 @@
 //! Online key-service source: the client of the key service protocol, version 1 (PROTOCOL.md).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
 use libfreemkv::aacs::types::{HostCert, UnitKey};
 use libfreemkv::halt::Liveness;
-use libfreemkv::keysource::{DecodeSampleSet, ResolveCtx};
+use libfreemkv::keysource::{DecodeSampleSet, DiscFile, ResolveCtx};
 use libfreemkv::{Error, Halt, KeySource};
 use ureq::config::Config;
 use ureq::http::Uri;
@@ -19,6 +18,9 @@ use ureq::unversioned::transport::time::Duration as UreqDuration;
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
 };
+
+mod disc;
+use disc::{KeyKind, Known, Lookup, protocol_hash};
 
 /// Connect bound, TLS handshake included (stop-design-v5 T15: "10 s with no answer").
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,7 +42,7 @@ pub(crate) const WORKER_POLL_SLICE: Duration = Duration::from_millis(20);
 /// and too few risks a false-positive match. Kept public so gathering
 /// callers (the CLI, autorip) sample at least this many.
 pub use libfreemkv::keysource::MIN_SAMPLE_UNITS;
-/// The most content samples sent in one key request.
+/// The most content samples a key service is given at once.
 const MAX_SAMPLE_UNITS: usize = 64;
 /// Hard cap on the key-service response body. A real unit-key reply is a few
 /// hundred bytes; bound the read so a malicious/compromised server can't drive
@@ -445,7 +447,7 @@ thread_local! {
 /// a cut upload from an answer that never came.
 #[derive(Debug, Clone, Copy, Default)]
 struct Wire {
-    /// The request's path, for the log.
+    /// The request's path for the log, with `<id>` for a disc's id.
     path: &'static str,
     started: Option<std::time::Instant>,
     /// The body's size; the headers sent with it are not counted.
@@ -534,7 +536,7 @@ impl Wire {
     }
 }
 
-// Bump this thread's active query Liveness, if `KeyJob::run` set one; a no-op
+// Bump this thread's active query Liveness, if `Lookup::start` set one; a no-op
 // off a worker thread (or with no ctx.progress()).
 fn bump_active_progress() {
     ACTIVE_QUERY_PROGRESS.with(|p| {
@@ -735,16 +737,12 @@ fn query_slots_in_flight(host: &str) -> usize {
     inflight.get(host).copied().unwrap_or(0)
 }
 
-/// What a worker hands back: the source's answer and the reachability of its request, if sent.
-type WorkerOutcome = (Result<Vec<UnitKey>, Error>, Option<DecodeReachability>);
-
-// Runs `work` (DNS and request) on a worker in one of `host`'s slots. Per spec, stop-design-v5
-// §2.7: "The caller never blocks inside ureq"; on Stop it returns `Halted` within a slice.
-fn run_on_worker(
+// Runs `work` (DNS and request) on a worker in one of `host`'s slots.
+fn start_worker<T: Send + 'static>(
     host: &str,
     halt: &Halt,
-    work: impl FnOnce() -> WorkerOutcome + Send + 'static,
-) -> Result<Vec<UnitKey>, Error> {
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<mpsc::Receiver<T>, Error> {
     let waited = std::time::Instant::now();
     let slot = acquire_query_slot(host, halt)?;
     tracing::info!(target: "freemkv::keysource", phase = "keyserver_slot", waited_ms = waited.elapsed().as_millis() as u64, "key-service connection slot acquired");
@@ -764,19 +762,17 @@ fn run_on_worker(
         );
         return Err(Error::KeyServiceUnavailable);
     }
+    Ok(rx)
+}
+
+// What a worker came back with. Per spec, stop-design-v5 §2.7: "The caller never blocks inside
+// ureq"; on Stop it returns `Halted` within a slice, and the worker is abandoned: its answer is
+// dropped with the channel.
+fn worker_answer<T>(answer: &mpsc::Receiver<T>, halt: &Halt) -> Result<T, Error> {
     loop {
-        if halt.is_cancelled() {
-            // Per spec, stop-design-v5 §2.7: "On Stop, the call returns `Halted` and records
-            // nothing." The worker is abandoned; its answer is dropped with the channel.
-            return Err(Error::Halted);
-        }
-        match rx.recv_timeout(WORKER_POLL_SLICE) {
-            Ok((answer, reachability)) => {
-                // "Reachability is recorded on the caller's thread, and only when the
-                // worker's result arrives" (stop-design-v5 §2.7).
-                set_decode_reachability(reachability);
-                return answer;
-            }
+        halt.check()?;
+        match answer.recv_timeout(WORKER_POLL_SLICE) {
+            Ok(answer) => return Ok(answer),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 tracing::warn!(
@@ -803,8 +799,7 @@ pub struct OnlineSource {
     /// KU-K1 (J15): whether the most recent `query` failure was transport-class
     /// (`DecodeReachability::Transport`). Reset on every success.
     last_failure_transport: AtomicBool,
-    /// Set once `/v1/status` was asked after a 404 to a key request.
-    token_checked: Arc<AtomicBool>,
+    known: Mutex<Known>,
     /// The UTC day, which ends a host-certificate session; the tests move it.
     utc_day: fn() -> u64,
     #[cfg(test)]
@@ -834,24 +829,6 @@ fn pinned_agent(
     agent
 }
 
-/// What a key request asks for: its `type`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeyKind {
-    /// The Unit Keys of the disc.
-    Unit,
-    /// Those of its AACS 2.1 forensic segments.
-    Segment,
-}
-
-impl KeyKind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Unit => "unit",
-            Self::Segment => "segment",
-        }
-    }
-}
-
 impl OnlineSource {
     /// `base_url` is the service's base address, to which the protocol's paths are added; one
     /// saved before 1.9.0 may end in `/decode`, which is dropped. Both are taken as
@@ -873,7 +850,7 @@ impl OnlineSource {
             secret,
             agent: Arc::new(Mutex::new(None)),
             last_failure_transport: AtomicBool::new(false),
-            token_checked: Arc::default(),
+            known: Mutex::default(),
             utc_day: today_utc,
             #[cfg(test)]
             test_net: None,
@@ -883,6 +860,10 @@ impl OnlineSource {
     #[cfg(test)]
     fn agent_for(&self, pinned: Vec<SocketAddr>) -> Arc<ureq::Agent> {
         pinned_agent(&self.agent, pinned)
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // The configured service, as a worker needs it.
@@ -898,8 +879,8 @@ impl OnlineSource {
 
     // Refuses a URL or token no request can be made with, before anything is read or sent.
     fn check_config(&self) -> Result<(), Error> {
-        // The body carries base64 key material and, when configured, a replayable bearer
-        // token: never over plaintext.
+        // The requests carry key material and, when configured, a replayable bearer token:
+        // never over plaintext.
         if !self.base_url.starts_with("https://") {
             tracing::error!(
                 target: "freemkv::keysource",
@@ -936,7 +917,7 @@ impl OnlineSource {
         );
         set_decode_reachability(None);
         self.check_config()?;
-        let (status, answer) = match self.endpoint().request("/v1/status", None, || true) {
+        let (status, answer) = match self.endpoint().get("/v1/status", || true) {
             Ok(sent) => (http_status(&sent), interpret_status(sent)),
             Err(e) => (None, Err(e)),
         };
@@ -944,7 +925,7 @@ impl OnlineSource {
         answer
     }
 
-    // One key request for this disc. `Ok(empty)`: the service has no key, or was not asked for
+    // One lookup of this disc's keys. `Ok(empty)`: the service has no key, or was not asked for
     // lack of disc data. `Err`: it gave no answer. `halt` stops it.
     fn query_with(
         &self,
@@ -959,22 +940,19 @@ impl OnlineSource {
             return Ok(Vec::new());
         }
         self.check_config()?;
-        // A pending Stop returns before any disc material is read or encoded (up to 64 MiB).
-        if halt.is_cancelled() {
-            return Err(Error::Halted);
-        }
-        let key_file = ctx.unit_key_ro();
-        if key_file.is_empty() {
+        // A pending Stop returns before any disc material is read.
+        halt.check()?;
+        let Some(disc_hash) = protocol_hash(ctx.disc_hash()) else {
             tracing::info!(
                 target: "freemkv::keysource",
-                "the disc's key file was not read, and a key request needs it; skipping the \
-                 online source"
+                "the disc's key file was not read, so it has no disc hash to ask about; skipping \
+                 the online source"
             );
             return Ok(Vec::new());
-        }
+        };
         // Prove the minimum by TYPE: `DecodeSampleSet` only exists with >=
-        // MIN_SAMPLE_UNITS units, so the request can't be built under-sized
-        // (too few risks the service matching an incidental unit — FMTS).
+        // MIN_SAMPLE_UNITS units, so the service can't be given too few
+        // (which risks it matching an incidental unit — FMTS).
         let gathered = ctx.samples(MAX_SAMPLE_UNITS).unwrap_or_default();
         let n = gathered.len();
         let Some(samples) = DecodeSampleSet::new(gathered) else {
@@ -982,49 +960,36 @@ impl OnlineSource {
                 target: "freemkv::keysource",
                 samples = n,
                 min = MIN_SAMPLE_UNITS,
-                "too few content samples for a reliable online key request; skipping the online source"
+                "too few content samples to ask a key service with; skipping the online source"
             );
             return Ok(Vec::new());
         };
-        // libfreemkv reads 64 MiB of an MKB at most, the protocol's limit.
-        let mkb = ctx.mkb().unwrap_or(&[]);
-        let vid = ctx.vid();
-        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-        let mut body = serde_json::json!({
-            "type": kind.name(),
-            "key_file": b64(key_file),
-            "samples": samples.units().iter().map(|u| b64(u)).collect::<Vec<_>>(),
-        });
-        if !mkb.is_empty() {
-            body["mkb"] = b64(mkb).into();
-        }
-        if let Some(vid) = &vid {
-            let hex: String = vid.0.iter().map(|b| format!("{b:02x}")).collect();
-            body["volume_id"] = hex.into();
-        }
         tracing::info!(
             target: "freemkv::keysource",
             phase = "keyserver_request",
             kind = kind.name(),
-            key_file_bytes = key_file.len(),
-            mkb_bytes = mkb.len(),
             samples = n,
             url_chars = self.base_url.chars().count(),
-            has_vid = vid.is_some(),
             has_token = !self.secret.is_empty(),
             token_chars = self.secret.len(),
-            "key-service request prepared"
+            "asking the key service about this disc"
         );
-        // Everything below touches the network, so it runs on a worker.
-        let job = KeyJob {
-            endpoint: self.endpoint(),
+        let lookup = Lookup {
+            source: self,
             kind,
-            body: body.to_string(),
-            halt: halt.clone(),
-            progress: ctx.progress().cloned(),
-            token_checked: self.token_checked.clone(),
+            disc_hash,
+            ctx,
+            samples,
+            halt,
         };
-        run_on_worker(&slot_host(&self.base_url), halt, move || job.run())
+        let (answer, reachability) = match lookup.run() {
+            Ok((keys, reachability)) => (Ok(keys), Some(reachability)),
+            Err((e, reachability)) => (Err(e), reachability),
+        };
+        // "Reachability is recorded on the caller's thread, and only when the
+        // worker's result arrives" (stop-design-v5 §2.7); on a Stop, nothing is.
+        set_decode_reachability(reachability);
+        answer
     }
 
     // `query_with` under the ctx's own Stop (ST-K1b); a ctx without one cannot be stopped.
@@ -1039,6 +1004,16 @@ impl OnlineSource {
             .store(transport, Ordering::Relaxed);
         result
     }
+}
+
+/// What a request carries, which gives its method too.
+enum Payload<'a> {
+    /// A GET.
+    None,
+    /// A POST.
+    Json(&'a str),
+    /// A PUT.
+    Bytes(&'a [u8]),
 }
 
 /// Where a request goes and with what token.
@@ -1095,14 +1070,19 @@ impl Endpoint {
         request.header("Authorization", format!("Bearer {}", self.secret))
     }
 
-    // One request to `path`: a POST of `body`, or a GET without one. `may_send` is asked once,
+    fn get(&self, path: &'static str, may_send: impl FnOnce() -> bool) -> Result<Sent, Error> {
+        self.request(path, path, Payload::None, may_send)
+    }
+
+    // One request to `url_path`, which is `path` in the log. `may_send` is asked once,
     // after the host lookup and right before the connection; when it says no, nothing is sent
     // and this is `Halted`. The caller has passed `OnlineSource::check_config`. SECURITY: never
-    // log the body or the token.
+    // log the body, the token, or `url_path`, which may hold a disc's id.
     fn request(
         &self,
         path: &'static str,
-        body: Option<&str>,
+        url_path: &str,
+        body: Payload,
         may_send: impl FnOnce() -> bool,
     ) -> Result<Sent, Error> {
         let (agent, base_url) = match self.guarded_agent() {
@@ -1137,8 +1117,12 @@ impl Endpoint {
         if !may_send() {
             return Err(Error::Halted);
         }
-        let url = format!("{base_url}{path}");
-        let body_bytes = body.map_or(0, str::len) as u64;
+        let url = format!("{base_url}{url_path}");
+        let body_bytes = match body {
+            Payload::None => 0,
+            Payload::Json(text) => text.len(),
+            Payload::Bytes(bytes) => bytes.len(),
+        } as u64;
         tracing::info!(
             target: "freemkv::keysource",
             phase = "keyserver_request",
@@ -1155,87 +1139,16 @@ impl Endpoint {
             };
         });
         Ok(match body {
-            Some(body) => self
+            Payload::None => self.authorised(agent.get(&url)).call(),
+            Payload::Json(text) => self
                 .authorised(agent.post(&url))
                 .header("Content-Type", "application/json")
-                .send(body.as_bytes()),
-            None => self.authorised(agent.get(&url)).call(),
+                .send(text.as_bytes()),
+            Payload::Bytes(bytes) => self
+                .authorised(agent.put(&url))
+                .header("Content-Type", "application/octet-stream")
+                .send(bytes),
         })
-    }
-
-    // Asks whether the address and the token are good.
-    fn status(&self, may_send: impl FnOnce() -> bool) -> Result<KeyserverAnswer, Error> {
-        interpret_status(self.request("/v1/status", None, may_send)?)
-    }
-}
-
-/// One key request, owned so it can run on a worker thread.
-struct KeyJob {
-    endpoint: Endpoint,
-    kind: KeyKind,
-    body: String,
-    /// The caller's Stop, re-checked after the lookup, before anything is sent: a reopen's
-    /// query is then the only one the service ever sees.
-    halt: Halt,
-    /// §2.7, T29: bumped on every body byte moved and at answer; held `busy()`
-    /// for the call's duration. `None` when the ctx carries no `Liveness`.
-    progress: Option<Liveness>,
-    /// The source's `token_checked`.
-    token_checked: Arc<AtomicBool>,
-}
-
-impl KeyJob {
-    fn run(self) -> WorkerOutcome {
-        // §2.1 bullet 3: "The K1 worker holds busy() while a key-service call is
-        // in flight" — held for the worker's whole run, including past a Stop
-        // the caller already gave up on (the worker still runs to its own bound).
-        let _busy = self.progress.as_ref().map(Liveness::busy);
-        ACTIVE_QUERY_PROGRESS.with(|p| *p.borrow_mut() = self.progress.clone());
-        let may_send = || !self.halt.is_cancelled();
-        let (status, answer) = match self
-            .endpoint
-            .request("/v1/keys", Some(&self.body), may_send)
-        {
-            Ok(sent) => (http_status(&sent), interpret_keys(sent, self.kind)),
-            Err(e) => (None, Err(e)),
-        };
-        if status == Some(404) {
-            self.check_token_after_404();
-        }
-        let reachability = reachability(status, answer.as_ref().err());
-        (answer, reachability)
-    }
-
-    // A 404 does not say whether the disc or the token is unknown, so the status is asked, once
-    // per source. It only logs: the answer stays "no key".
-    fn check_token_after_404(&self) {
-        if self.token_checked.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        match self.endpoint.status(|| !self.halt.is_cancelled()) {
-            Ok(KeyserverAnswer::TokenAccepted) => tracing::info!(
-                target: "freemkv::keysource",
-                phase = "keyserver_request",
-                "the key service accepts the token: it has no key for this disc"
-            ),
-            Ok(KeyserverAnswer::TokenNotConfirmed(_)) | Err(Error::KeyServiceUnauthorized) => {
-                tracing::warn!(
-                    target: "freemkv::keysource",
-                    phase = "keyserver_request",
-                    has_token = !self.endpoint.secret.is_empty(),
-                    "the key service did not accept the token: a missing, wrong or expired \
-                     token may be why it gave no key"
-                );
-            }
-            // A Stop: the caller has its own `Halted`.
-            Err(Error::Halted) => {}
-            Err(e) => tracing::warn!(
-                target: "freemkv::keysource",
-                phase = "keyserver_request",
-                error_code = e.code(),
-                "the token could not be tested, so it may be why the key service gave no key"
-            ),
-        }
     }
 }
 
@@ -1271,14 +1184,15 @@ fn interpret_status(sent: Sent) -> Result<KeyserverAnswer, Error> {
     Ok(answer)
 }
 
-/// How a key request ended: what a caller needs to tell a *genuine no-key* (the service
-/// answered) from a *transient outage* (no answer, or a 5xx) WITHOUT a second request. Recorded
-/// per thread by [`OnlineSource`] for every key request and connection test; read (and cleared)
-/// with [`take_last_decode_reachability`].
+/// How a lookup of a disc's keys ended: what a caller needs to tell a *genuine no-key* (the
+/// service answered) from a *transient outage* (no answer, or a 5xx) WITHOUT a second request.
+/// Recorded per thread by [`OnlineSource`] for every lookup and connection test; read (and
+/// cleared) with [`take_last_decode_reachability`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeReachability {
-    /// The service answered with this HTTP status: a 200 with or without keys, a 404 ("no"), or
-    /// any other. The caller maps it to a verdict.
+    /// The service answered. 200: it said whether it has keys for the disc (a 404 to the request
+    /// for the keys is the same as an empty list of them). 404: it does not accept the token, or
+    /// gives no keys. Any other: the HTTP status of the request that failed.
     Status(u16),
     /// No whole HTTP answer: connection refused, timeout, DNS or TLS failure.
     Transport,
@@ -1469,73 +1383,6 @@ fn read_capped(
     Ok((body.len() <= cap).then_some(body))
 }
 
-// Turns the answer to a key request into this source's. SECURITY: never log the body, nor an
-// error of the JSON parser, which quotes it.
-fn interpret_keys(sent: Sent, kind: KeyKind) -> Result<Vec<UnitKey>, Error> {
-    let mut resp = sent.map_err(|e| send_failure(&e))?;
-    // §2.7, T29: "bumps it ... at answer" — this IS the answer.
-    bump_active_progress();
-    let keys = match resp.status().as_u16() {
-        200 => match read_capped(&mut resp, MAX_RESPONSE_BYTES)? {
-            Some(body) => parse_keys(&body, kind),
-            None => Err("it is longer than 1 MiB"),
-        },
-        404 => Ok(Vec::new()),
-        status => return Err(http_failure(status)),
-    };
-    let keys = keys.map_err(|problem| {
-        let err = Error::KeyServiceBadReply;
-        tracing::warn!(
-            target: "freemkv::keysource",
-            phase = "keyserver_request",
-            error_code = err.code(),
-            kind = kind.name(),
-            problem,
-            "the key service's answer cannot be read, so none of it is used"
-        );
-        err
-    })?;
-    tracing::info!(
-        target: "freemkv::keysource",
-        phase = "keyserver_request",
-        http_status = resp.status().as_u16(),
-        kind = kind.name(),
-        keys = keys.len(),
-        elapsed_ms = on_wire(|_| ()).elapsed_ms(),
-        "{}",
-        if keys.is_empty() {
-            "the key service gave no key"
-        } else {
-            "the key service gave keys"
-        }
-    );
-    Ok(keys)
-}
-
-// The keys in an answer, or what is wrong with it. Nothing is skipped: a caller takes the set
-// for complete.
-fn parse_keys(body: &[u8], kind: KeyKind) -> Result<Vec<UnitKey>, &'static str> {
-    let json: serde_json::Value = serde_json::from_slice(body).map_err(|_| "it is not JSON")?;
-    let list = json.get("keys").and_then(|k| k.as_array());
-    let mut keys = Vec::new();
-    for (at, entry) in (0..).zip(list.ok_or("it has no list of keys")?) {
-        let idx = match kind {
-            KeyKind::Unit => at,
-            KeyKind::Segment => entry
-                .get("index")
-                .and_then(|i| u32::try_from(i.as_u64()?).ok()?.checked_sub(1))
-                .ok_or("a segment key has no index from 1 on")?,
-        };
-        let key = hex_field::<16>(entry, "key").ok_or("a key is not 32 hex digits")?;
-        keys.push(UnitKey::new(idx, key));
-    }
-    keys.sort_by_key(|k| k.idx);
-    if (0..).zip(&keys).any(|(at, k)| k.idx != at) {
-        return Err("the indexes of the segment keys have a gap or a repeat");
-    }
-    Ok(keys)
-}
-
 // Days since 1970-01-01 UTC.
 fn today_utc() -> u64 {
     std::time::SystemTime::now()
@@ -1716,7 +1563,7 @@ fn start_cert_request(
 // Asks `endpoint` for a certificate, on the worker, and says what the answer means for the
 // session.
 fn fetch_host_cert(endpoint: &Endpoint, may_send: impl FnOnce() -> bool) -> CertOutcome {
-    let answer = endpoint.request("/v1/host-cert", None, may_send);
+    let answer = endpoint.get("/v1/host-cert", may_send);
     match answer.and_then(interpret_host_cert) {
         Ok(cert) => CertOutcome::Settled(cert),
         Err(Error::Halted) => CertOutcome::NotSent,

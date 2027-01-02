@@ -18,10 +18,9 @@ publish = false
 # libfreemkv is git-only now; the committed [patch.crates-io] below redirects this
 # bare version req to the libfreemkv git tag (local dev overrides it to a path).
 libfreemkv = "1.8"
-# OnlineSource: POST disc inputs + samples to a key service over HTTP.
+# OnlineSource: the key service protocol over HTTPS.
 ureq = { version = "3", features = ["json"] }
 serde_json = "1"
-base64 = "0.23"
 # KeydbSource::save: decompress a downloaded keydb (.zip / .gz). Same versions
 # already in the resolved graph via libfreemkv — no new tree, no new HTTP stack.
 flate2 = "1"

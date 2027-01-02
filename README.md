@@ -14,7 +14,13 @@ does all key derivation.
   caller in a process one cached index of the file.
 - `OnlineSource` asks a remote key service over HTTPS for the keys of a disc, and for
   the host certificate that some drives need. Any service that follows
-  [PROTOCOL.md](PROTOCOL.md) will do; `tests/protocol` has examples to test one with.
+  [PROTOCOL.md](PROTOCOL.md) will do; `tests/protocol` has examples to test one with, and
+  [openapi.json](openapi.json) describes the requests for tools that read OpenAPI.
+  It sends the service the disc hash (the SHA-1 of the disc's key file), and then only what the
+  service asks for: encrypted samples of the content, the key file, the MKB, the Volume ID, and
+  the BD+ files `BDSVM/*.svm`. The BD+ files go out in the background after the answer, also
+  when the service has no key. When an earlier source has the keys, the service is not asked and
+  gets nothing.
 - `MultiSource` tries several sources in order.
 - `keydb_format` exposes the `keydb.cfg` parser (`KeyDb`, `DiscEntry`).
 

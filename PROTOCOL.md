@@ -11,17 +11,20 @@ client sends and accepts. How a service finds a key is its own business.
   its end is dropped, and so is `/decode`, with which addresses ended before version 1.
 - HTTPS only. Redirects are not followed. HTTP proxies are not used.
 - With a token, every request has `Authorization: Bearer <token>`.
-- The body of a request is JSON, with `Content-Type: application/json`.
-- Keys, the Volume ID and certificates are hex without `0x`. Files and samples are standard
-  Base64.
+- The body of a request is JSON, with `Content-Type: application/json`, unless this page says
+  otherwise.
+- Hashes, keys and certificates in JSON are hex without `0x`.
 - Ignore fields you do not know. The client does the same.
 - [tests/protocol](tests/protocol) has an example of every request and answer, to test a service
   with.
+- [openapi.json](openapi.json) describes the requests and answers for tools. This page wins.
 
 | Request | Purpose | Answer |
 |---|---|---|
 | `GET /v1/status` | Test the address and the token | 204 |
-| `POST /v1/keys` | The keys of a disc | 200 and JSON |
+| `POST /v1/disc` | What the service needs for a disc | 200 and JSON |
+| `PUT /v1/disc/<id>/<name>` | Give it that | 204 |
+| `GET /v1/disc/<id>/keys` | The keys of the disc | 200 and JSON |
 | `GET /v1/host-cert` | A host certificate (optional) | 200 and JSON |
 
 ## Saying no
@@ -29,39 +32,67 @@ client sends and accepts. How a service finds a key is its own business.
 **404 with an empty body is the answer to everything a service does not serve**: no key for
 this disc, a token it does not accept, a request it does not understand, no host certificate. A
 service need not say which, so that a stranger learns nothing. The client reads a 404 as "no"
-and never as a fault. After the first 404 to a key request it asks `/v1/status` once: 204 means
-that the token is good and the disc has no key, and anything else that the token may be wrong.
+and never as a fault. Only with an accepted token does it get as far as asking for keys, so a 404
+there means that the disc has no key.
 
 | Other status | The client takes it as |
 |---|---|
 | 401, 403 | The token is not accepted, for a service that wants to say so |
+| 409 | Something the service needs was not sent, see below |
 | 429 | Too many requests |
 | 408, 425, 5xx | The service has a fault, which may pass |
 | Anything else | The address is wrong |
 
-## `POST /v1/keys`
+## The keys of a disc
+
+The client gives what the service needs for a disc, and then asks for its keys.
+
+### 1. `POST /v1/disc`: what do you need?
 
 ```json
-{
-  "type": "unit",
-  "key_file": "<Base64>",
-  "mkb": "<Base64>",
-  "volume_id": "00112233445566778899aabbccddeeff",
-  "samples": ["<Base64>", "<Base64>"]
-}
+{ "disc_hash": "00112233445566778899aabbccddeeff00112233", "type": "unit" }
 ```
 
 | Field | Content |
 |---|---|
+| `disc_hash` | The SHA-1 of the disc's key file |
 | `type` | `unit` for the keys of the disc, `segment` for those of its AACS 2.1 forensic segments |
-| `key_file` | The disc's key file, unchanged: `Unit_Key_RO.inf`, or `VTKF*.AACS` on an HD DVD. Its SHA-1 identifies the disc |
-| `mkb` | The Media Key Block, at most 64 MiB. Absent when it could not be read |
-| `volume_id` | 16 bytes. Absent when it is not known, as with many disc images |
-| `samples` | 8 to 64 encrypted pieces of the disc's content, 6,144 bytes each. For `segment` they come from segments of index 1 |
 
-Without a key file or 8 samples the client asks nothing. In a segment only every other piece opens
-with the segment's key, and the client does not know which half: when one half gets no key, it asks
-again with the other.
+```json
+{
+  "id": "7f3a9c…",
+  "need": ["samples", "key_file", "mkb", "volume_id"],
+  "later": ["bdplus"]
+}
+```
+
+`need` is what the service wants before it gives a key, and `later` what it would like
+afterwards. Either may be absent. `samples` is always needed, also for a disc the service knows:
+only someone with the disc has them. Ask for nothing else that you already have.
+
+`id` is 16 to 64 letters and digits that nobody can guess. It belongs to this disc and this
+token, and is good for at least an hour.
+
+A 404 means that the service does not accept the token, or does not serve keys.
+
+### 2. `PUT /v1/disc/<id>/<name>`: here it is
+
+One request for each name, with the bytes themselves as its body and
+`Content-Type: application/octet-stream`. The answer is 204, or 404 if the service does not
+take it. Sending a name again replaces what was sent before.
+
+| Name | Content | May be missing |
+|---|---|---|
+| `samples` | 8 to 64 encrypted pieces of the disc's content, 6,144 bytes each, one after the other. For `segment` they come from segments of index 1 | No |
+| `key_file` | The disc's key file, unchanged: `Unit_Key_RO.inf`, or `VTKF*.AACS` on an HD DVD. Its SHA-1 must be `disc_hash` | No |
+| `mkb` | The Media Key Block, at most 64 MiB | Yes, when it could not be read |
+| `volume_id` | 16 bytes | Yes, when it is not known, as with many disc images |
+| `bdplus` | The files `*.svm` of the folder `BDSVM`, unchanged, as a tar without folders, at most 256 MiB. Not those of `BDSVM/BACKUP` | Yes, when the disc has none |
+
+For what it does not have, the client sends an empty body. It does the same for a name it does
+not know, so a service may ask for more than this page lists.
+
+### 3. `GET /v1/disc/<id>/keys`: may I have the keys?
 
 Try a key on the samples before you return it.
 
@@ -80,7 +111,19 @@ order: a gap or a repeat makes it unreadable.
 ```
 
 The answer is at most 1 MiB. If any key in it cannot be read, the client uses none of them and
-reports a fault of the service. An empty list means the same as 404.
+reports a fault of the service. An empty list means the same as 404: the service has no key for
+this disc.
+
+**409 means that something in `need` was not sent**, not even as an empty body. Its body names
+what is missing: `{ "need": ["mkb"] }`. The client sends that and asks once more.
+
+In a segment only every other piece opens with the segment's key, and the client does not know
+which half: when one half gets no key, it sends the other as `samples` and asks again.
+
+### 4. Afterwards
+
+Whatever the answer was, the client then sends what `later` names, in the background. Nobody
+waits for it, and a failure is not reported.
 
 ## `GET /v1/host-cert`
 
