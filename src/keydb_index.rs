@@ -16,16 +16,14 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::exact_hex;
 use crate::keydb_format::{
     DiscEntry, GlobalKeys, KeyDb, MAX_KEYDB_BYTES, ParseStats, disc_row_damaged, disc_row_hash,
-    dispatch_line, not_utf8_error, over_cap_error,
+    dispatch_line, not_utf8_error, over_cap_error, stored_hash,
 };
 
 // Line offsets are stored as `u32`: every offset is below the load cap.
 const _: () = assert!(MAX_KEYDB_BYTES < u32::MAX as u64);
-
-/// Length, in hex digits, of a real AACS disc hash (SHA-1, 20 bytes).
-const HASH_DIGITS: usize = 40;
 
 /// The parsed global rows plus a hash -> line-offset index of the disc rows.
 #[derive(Default)]
@@ -50,19 +48,6 @@ pub(crate) enum Lookup {
     Missing,
     /// The indexed line no longer holds that hash: the file changed after indexing.
     Stale,
-}
-
-/// Decode exactly 40 hex digits (either case) into a 20-byte hash.
-fn hash20(digits: &[u8]) -> Option<[u8; 20]> {
-    if digits.len() != HASH_DIGITS {
-        return None;
-    }
-    let nibble = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    let mut out = [0u8; 20];
-    for (slot, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
-        *slot = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-    }
-    Some(out)
 }
 
 /// One raw line as `str::lines` yields it: without its `\n` / `\r\n` ending, and on the
@@ -125,16 +110,11 @@ impl KeydbIndex {
             // `start` is below the cap (asserted above), so it fits in a u32.
             let at = start as u32;
             // `disc_row_hash` guarantees `0x`/`0X` + ASCII hex digits.
-            let digits = &hash.as_bytes()[2..];
-            match hash20(digits) {
+            match exact_hex(&hash[2..]) {
                 Some(h) => rows.push((h, at)),
                 None => {
-                    if odd_rows
-                        .insert(hash.to_ascii_lowercase().into_boxed_str(), at)
-                        .is_some()
-                    {
-                        stats.disc_duplicate += 1;
-                    }
+                    let hash = hash.to_ascii_lowercase().into_boxed_str();
+                    stats.disc_duplicate += usize::from(odd_rows.insert(hash, at).is_some());
                 }
             }
         }
@@ -150,12 +130,11 @@ impl KeydbIndex {
         rows.sort_unstable();
         let before = rows.len();
         rows.dedup_by(|later, kept| {
-            if later.0 == kept.0 {
+            let same = later.0 == kept.0;
+            if same {
                 kept.1 = later.1;
-                true
-            } else {
-                false
             }
+            same
         });
         stats.disc_duplicate += before - rows.len();
         rows.shrink_to_fit();
@@ -174,33 +153,23 @@ impl KeydbIndex {
         self.rows.len() + self.odd_rows.len()
     }
 
-    /// The line offset of `query`'s row, plus the stored hash form it must parse back to.
-    /// Normalised exactly like [`KeyDb::find_disc`]: trim, lowercase, strip every leading
-    /// `0x`, then match `0x` + the rest. (`find_disc`'s no-prefix fallback can never match:
-    /// every stored hash starts with `0x` and the stripped query never does.)
-    fn offset_of(&self, query: &str) -> (Option<u32>, String) {
-        let lower = query.trim().to_lowercase();
-        let hash = lower.trim_start_matches("0x");
-        let key = format!("0x{hash}");
-        let offset = match hash20(hash.as_bytes()) {
-            Some(h) => self
-                .rows
-                .binary_search_by(|row| row.0.cmp(&h))
-                .ok()
-                .map(|i| self.rows[i].1),
-            None => self.odd_rows.get(key.as_str()).copied(),
-        };
-        (offset, key)
-    }
-
-    /// Look `query` up, reading its one row from `file`: the handle whose stamp matched
-    /// this index. A row that no longer parses to the queried hash reports [`Lookup::Stale`].
+    /// Look `query` up as [`KeyDb::find_disc`] does, reading its one row from `file`: the handle
+    /// whose stamp matched this index. A row that no longer parses to the queried hash reports
+    /// [`Lookup::Stale`].
     pub(crate) fn find(&self, file: &File, query: &str) -> std::io::Result<Lookup> {
-        let (Some(offset), key) = self.offset_of(query) else {
+        let hash = stored_hash(query);
+        let offset = match exact_hex(&hash[2..]) {
+            Some(h) => {
+                let at = self.rows.binary_search_by_key(&h, |row| row.0);
+                at.ok().map(|i| self.rows[i].1)
+            }
+            None => self.odd_rows.get(hash.as_str()).copied(),
+        };
+        let Some(offset) = offset else {
             return Ok(Lookup::Missing);
         };
         Ok(match read_entry(file, offset)? {
-            Some(entry) if *entry.disc_hash == *key => Lookup::Found(entry),
+            Some(entry) if *entry.disc_hash == *hash => Lookup::Found(entry),
             _ => Lookup::Stale,
         })
     }

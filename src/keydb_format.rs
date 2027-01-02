@@ -7,9 +7,16 @@
 //! [`std::io::Result`], not libfreemkv's error type.
 
 use std::collections::HashMap;
+use std::fmt::{self, Write as _};
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::path::Path;
 use std::sync::Arc;
 
 use libfreemkv::aacs::types::{DeviceKey, HostCert};
+use libfreemkv::hex::{
+    parse_hex_bytes, parse_hex_fixed, parse_hex_u8, parse_hex_u16, parse_hex_u32,
+};
 
 /// A keydb per-disc unit key: the CPS-unit number paired with its 16-byte key.
 pub type NumberedUnitKey = (u32, [u8; 16]);
@@ -46,8 +53,8 @@ pub struct KeyDb {
 
 // Key material must never leak via `{:?}`; both types below carry raw AACS key bytes.
 
-impl std::fmt::Debug for KeyDb {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for KeyDb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyDb")
             .field("device_keys_len", &self.device_keys.len())
             .field("processing_keys_len", &self.processing_keys.len())
@@ -57,8 +64,8 @@ impl std::fmt::Debug for KeyDb {
     }
 }
 
-impl std::fmt::Debug for DiscEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for DiscEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DiscEntry")
             .field("disc_hash", &self.disc_hash)
             .field("title", &self.title)
@@ -118,52 +125,59 @@ pub struct DiscEntry {
     pub is_uhd: bool,
 }
 
-// Parse a hex string like "0xABCD..." into bytes. Operates on bytes, not
-// `&str` char boundaries: the keydb is third-party content, so a non-ASCII
-// scalar must not panic on a mid-codepoint slice. Non-hex byte -> `None`.
-pub(crate) fn parse_hex(s: &str) -> Option<Vec<u8>> {
-    // The one workspace hex parser (strips an optional 0x/0X, byte-based).
-    libfreemkv::hex::parse_hex_bytes(s)
+// What follows `name` in `line`, up to the next `|`.
+fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    Some(line.split(name).nth(1)?.split('|').next()?.trim())
 }
 
-// Read digits right after the first `marker` in `text`. Byte-based so
-// untrusted comment text never panics on a char boundary; skips whitespace
-// before the digits, serving both `MKBv<N>` and `VolumeSize: <N>`.
+// `value` without the `; comment` glued onto it.
+fn uncommented(value: &str) -> &str {
+    value.split(';').next().unwrap_or_default().trim()
+}
+
+// The number right after the first `marker` in `text`, as in `MKBv<N>` and `VolumeSize: <N>`.
 fn parse_digits_after<T: std::str::FromStr>(text: &str, marker: &str) -> Option<T> {
-    let bytes = text.as_bytes();
-    let start = text.find(marker)? + marker.len();
-    let mut i = start;
-    // Skip any whitespace between the marker and the digits.
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let digit_start = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == digit_start {
+    let digits = text.split_once(marker)?.1.trim_ascii_start();
+    let end = digits.find(|c: char| !c.is_ascii_digit());
+    digits[..end.unwrap_or(digits.len())].parse().ok()
+}
+
+// | DK | DEVICE_KEY 0x... | DEVICE_NODE 0x... | KEY_UV 0x... | KEY_U_MASK_SHIFT 0x...
+fn parse_device_key(line: &str) -> Option<DeviceKey> {
+    Some(DeviceKey {
+        key: parse_hex_fixed(field(line, "DEVICE_KEY")?)?,
+        node: parse_hex_u16(field(line, "DEVICE_NODE")?)?,
+        uv: parse_hex_u32(field(line, "KEY_UV")?)?,
+        u_mask_shift: parse_hex_u8(uncommented(field(line, "KEY_U_MASK_SHIFT")?))?,
+    })
+}
+
+// An orphan DK row: only `DEVICE_KEY`, treated as terminal by the brute walker. `None` if a
+// position field is present: that is a positioned DK (`parse_device_key`).
+fn parse_orphan_dk(line: &str) -> Option<[u8; 16]> {
+    let position = ["DEVICE_NODE", "KEY_UV", "KEY_U_MASK_SHIFT"];
+    if position.iter().any(|name| line.contains(name)) {
         return None;
     }
-    // The digit run is pure ASCII, so this slice is a valid str.
-    std::str::from_utf8(&bytes[digit_start..i])
-        .ok()?
-        .parse()
-        .ok()
+    parse_hex_fixed(uncommented(field(line, "DEVICE_KEY")?))
 }
 
-/// Parse the host-cert revocation generation from a `Revoked in MKBv<N>`
-/// comment on a `| HC |`/`| HC2 |` line. `None` when absent.
-fn parse_revoked_at_mkb(line: &str) -> Option<u32> {
-    parse_digits_after(line, "Revoked in MKBv")
+// | PK | 0x...
+fn parse_processing_key(line: &str) -> Option<[u8; 16]> {
+    parse_hex_fixed(uncommented(line.split('|').nth(2)?))
 }
 
-/// Parse hex into a fixed-size array.
-pub(crate) fn parse_hex16(s: &str) -> Option<[u8; 16]> {
-    libfreemkv::hex::parse_hex_fixed::<16>(s)
-}
-
-pub(crate) fn parse_hex20(s: &str) -> Option<[u8; 20]> {
-    libfreemkv::hex::parse_hex_fixed::<20>(s)
+// `| HC | HOST_PRIV_KEY 0x... | HOST_CERT 0x... ; Revoked in MKBv<N>`, or `| HC2 |` for AACS 2.0:
+// the private key, the certificate and the revocation note. A certificate under `min_cert` bytes
+// is dropped here, so that no handshake is tried with it.
+fn parse_host_cert<const N: usize>(
+    line: &str,
+    min_cert: usize,
+) -> Option<([u8; N], Vec<u8>, Option<u32>)> {
+    let private_key = parse_hex_fixed(field(line, "HOST_PRIV_KEY")?)?;
+    let certificate = parse_hex_bytes(uncommented(field(line, "HOST_CERT")?))?;
+    let revoked_at_mkb = parse_digits_after(line, "Revoked in MKBv");
+    (certificate.len() >= min_cert).then_some((private_key, certificate, revoked_at_mkb))
 }
 
 // What `KeyDb::parse` threw away, by reason.
@@ -221,14 +235,13 @@ impl ParseStats {
     }
 }
 
-/// True when `line` is a row `KeyDb::parse` would actually ACCEPT into the db: a disc row, or a
-/// DK/PK/HC/HC2 row its real parser accepts, not merely one carrying the right prefix.
-/// `KeydbSource::save`'s "won't persist unparseable content" guard counts entries with THIS,
-/// through [`dispatch_line`], so the count cannot drift from the parser.
+/// True when `line` is a row `KeyDb::parse` would actually ACCEPT into the db, not merely one
+/// carrying the right prefix. `KeydbSource::save`'s "won't persist unparseable content" guard
+/// counts entries with THIS, through [`dispatch_line`], so the count cannot drift from the parser.
 pub(crate) fn is_parseable_entry_line(line: &str) -> bool {
     let mut keys = GlobalKeys::default();
     match dispatch_line(line, &mut keys, &mut ParseStats::default()) {
-        Some(row) => KeyDb::parse_disc_entry(row).is_some(),
+        Some(row) => disc_row_hash(row).is_some(),
         None => {
             !keys.device_keys.is_empty()
                 || !keys.processing_keys.is_empty()
@@ -260,19 +273,16 @@ pub(crate) fn dispatch_line<'a>(
     stats: &mut ParseStats,
 ) -> Option<&'a str> {
     let line = line.trim();
-
-    // Skip comments and empty lines
     if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
         return None;
     }
 
-    // Device Key: positioned rows -> `device_keys` (tree walk); orphan
-    // rows (no position fields) -> `processing_keys` (brute walker).
-    // Per AACS a "PK" IS a DK at terminal position, so both are DKs here.
+    // Positioned rows -> `device_keys` (tree walk); orphan rows (no position fields) ->
+    // `processing_keys` (brute walker). Per AACS a "PK" IS a DK at terminal position.
     if line.starts_with("| DK") {
-        if let Some(dk) = KeyDb::parse_device_key(line) {
+        if let Some(dk) = parse_device_key(line) {
             keys.device_keys.push(dk);
-        } else if let Some(key) = KeyDb::parse_orphan_dk(line) {
+        } else if let Some(key) = parse_orphan_dk(line) {
             keys.processing_keys.push(key);
         } else {
             stats.dk_rejected += 1;
@@ -280,12 +290,10 @@ pub(crate) fn dispatch_line<'a>(
         return None;
     }
 
-    // Processing Key
     if line.starts_with("| PK") {
-        if let Some(pk) = KeyDb::parse_processing_key(line) {
-            keys.processing_keys.push(pk);
-        } else {
-            stats.pk_rejected += 1;
+        match parse_processing_key(line) {
+            Some(pk) => keys.processing_keys.push(pk),
+            None => stats.pk_rejected += 1,
         }
         return None;
     }
@@ -294,45 +302,50 @@ pub(crate) fn dispatch_line<'a>(
     // row of its own (first in the file, after another HC2 row or a rejected HC row) it
     // is carried on a HostCert with an empty v1 cert, never written over another's.
     if line.starts_with("| HC2") {
-        if let Some((pk, cert, revoked_at_mkb)) = KeyDb::parse_host_cert_v2(line) {
-            let own_hc = keys
-                .host_certs
-                .last_mut()
-                .filter(|hc| hc.cert.private_key_v2.is_none() && !keys.hc_broken);
-            if let Some(hc) = own_hc {
-                hc.cert.private_key_v2 = Some(pk);
-                hc.cert.certificate_v2 = Some(cert);
-                // The revocation annotation can live on the HC2 line
-                // instead of the HC line; carry it onto the combined
-                // cert if the HC line had none, so it isn't lost.
-                if hc.revoked_at_mkb.is_none() {
-                    hc.revoked_at_mkb = revoked_at_mkb;
-                }
-            } else {
-                keys.host_certs.push(KeydbHostCert {
-                    cert: HostCert {
-                        private_key: [0u8; 20],
-                        certificate: Vec::new(),
-                        private_key_v2: Some(pk),
-                        certificate_v2: Some(cert),
-                    },
-                    revoked_at_mkb,
-                });
-            }
-        } else {
+        let Some((private_key, certificate, revoked_at_mkb)) = parse_host_cert(line, 132) else {
             stats.hc2_rejected += 1;
+            return None;
+        };
+        let own_hc = keys
+            .host_certs
+            .last_mut()
+            .filter(|hc| hc.cert.private_key_v2.is_none() && !keys.hc_broken);
+        if let Some(hc) = own_hc {
+            hc.cert.private_key_v2 = Some(private_key);
+            hc.cert.certificate_v2 = Some(certificate);
+            // The note can stand on the HC2 line instead of the HC line.
+            hc.revoked_at_mkb = hc.revoked_at_mkb.or(revoked_at_mkb);
+        } else {
+            keys.host_certs.push(KeydbHostCert {
+                cert: HostCert {
+                    private_key: [0u8; 20],
+                    certificate: Vec::new(),
+                    private_key_v2: Some(private_key),
+                    certificate_v2: Some(certificate),
+                },
+                revoked_at_mkb,
+            });
         }
         return None;
     }
 
-    // Host Certificate (AACS 1.0)
+    // Host Certificate (AACS 1.0), 92 bytes.
     if line.starts_with("| HC") {
-        if let Some(hc) = KeyDb::parse_host_cert(line) {
-            keys.host_certs.push(hc);
-            keys.hc_broken = false;
-        } else {
-            stats.hc_rejected += 1;
-            keys.hc_broken = true;
+        let parsed = parse_host_cert(line, 92);
+        keys.hc_broken = parsed.is_none();
+        match parsed {
+            Some((private_key, certificate, revoked_at_mkb)) => {
+                keys.host_certs.push(KeydbHostCert {
+                    cert: HostCert {
+                        private_key,
+                        certificate,
+                        private_key_v2: None,
+                        certificate_v2: None,
+                    },
+                    revoked_at_mkb,
+                });
+            }
+            None => stats.hc_rejected += 1,
         }
         return None;
     }
@@ -365,8 +378,7 @@ fn scan_disc_fields(rest: &str, mut found: impl FnMut(DiscField)) -> usize {
         let Some(value) = parts.next() else {
             break;
         };
-        // A trailing `; comment` is glued onto the row's last value.
-        let value = value.split(';').next().unwrap_or("").trim();
+        let value = uncommented(value);
         if tag == "U" {
             // Unit keys: "1-0xKEY 2-0xKEY".
             for pair in value.split(' ').map(str::trim) {
@@ -375,14 +387,14 @@ fn scan_disc_fields(rest: &str, mut found: impl FnMut(DiscField)) -> usize {
                 }
                 let parsed = pair
                     .split_once('-')
-                    .and_then(|(n, k)| Some((n.parse::<u32>().ok()?, parse_hex16(k)?)));
+                    .and_then(|(n, k)| Some((n.parse::<u32>().ok()?, parse_hex_fixed(k)?)));
                 match parsed {
                     Some((n, k)) => found(DiscField::UnitKey(n, k)),
                     None => damaged += 1,
                 }
             }
         } else if !value.is_empty() {
-            match parse_hex16(value) {
+            match parse_hex_fixed(value) {
                 Some(k) => found(match tag {
                     "M" => DiscField::MediaKey(k),
                     "I" => DiscField::Vid(k),
@@ -414,10 +426,14 @@ pub(crate) fn disc_row_hash(line: &str) -> Option<&str> {
     let digits = hash
         .strip_prefix("0x")
         .or_else(|| hash.strip_prefix("0X"))?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(hash)
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+}
+
+/// A disc hash as a caller may write it (any case, padded, with or without `0x`), in the form
+/// the disc rows are stored under.
+pub(crate) fn stored_hash(disc_hash: &str) -> String {
+    let lower = disc_hash.trim().to_lowercase();
+    format!("0x{}", lower.trim_start_matches("0x"))
 }
 
 /// Every host cert, best first, with no disc input: certs with no `Revoked in MKBv<N>` note in
@@ -427,15 +443,15 @@ pub(crate) fn rank_host_certs(certs: &[KeydbHostCert]) -> Vec<HostCert> {
     let mut ranked: Vec<&KeydbHostCert> = certs.iter().collect();
     ranked.sort_by_key(|hc| {
         let r = hc.revoked_at_mkb;
-        (r.is_some(), std::cmp::Reverse(r.unwrap_or(0)))
+        (r.is_some(), std::cmp::Reverse(r))
     });
     ranked.into_iter().map(|hc| hc.cert.clone()).collect()
 }
 
 /// The over-the-cap load error (the same text from every loader).
-pub(crate) fn over_cap_error(path: &std::path::Path) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
+pub(crate) fn over_cap_error(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
         format!(
             "keydb.cfg exceeds {MAX_KEYDB_BYTES} byte cap: {}",
             path.display()
@@ -444,16 +460,25 @@ pub(crate) fn over_cap_error(path: &std::path::Path) -> std::io::Error {
 }
 
 /// The not-UTF-8 load error (the same text from every loader).
-pub(crate) fn not_utf8_error(path: &std::path::Path) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
+pub(crate) fn not_utf8_error(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
         format!("keydb.cfg is not valid UTF-8: {}", path.display()),
     )
 }
 
+// Bytes as a keydb holds them: `0x` and lower-case digits.
+struct Hex<'a>(&'a [u8]);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("0x")?;
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
 impl KeyDb {
-    /// Construct an empty KeyDb. Used by unit tests; production code
-    /// reaches a populated KeyDb via [`KeyDb::load`] or [`KeyDb::parse`].
+    /// An empty KeyDb, to fill by hand; [`KeyDb::load`] and [`KeyDb::parse`] give a populated one.
     pub fn empty() -> Self {
         KeyDb {
             device_keys: Vec::new(),
@@ -473,9 +498,7 @@ impl KeyDb {
         db
     }
 
-    /// [`Self::parse`] without the log — the seam the rejection-counting tests
-    /// assert on (a `tracing` subscriber would be the only other way to observe
-    /// a count, and the count is the thing under test, not its formatting).
+    // `Self::parse` without the log, and what it counted.
     pub(crate) fn parse_counted(data: &str) -> (Self, ParseStats) {
         let mut stats = ParseStats::default();
         let mut keys = GlobalKeys::default();
@@ -486,26 +509,19 @@ impl KeyDb {
         // row (a keydb saved by a Windows editor).
         let data = data.strip_prefix('\u{feff}').unwrap_or(data);
 
+        // No entry cap — a keydb must hold every row.
         for line in data.lines() {
-            // A malformed `0x…` row is COUNTED as rejected, never silently
-            // dropped. No entry cap — a keydb must hold every row.
             let Some(line) = dispatch_line(line, &mut keys, &mut stats) else {
                 continue;
             };
-            match Self::parse_disc_entry(line) {
-                // The map key IS the entry's own `disc_hash` allocation
-                // (`Arc` clone, no second copy of the string).
-                Some(entry) => {
-                    stats.disc_damaged += usize::from(disc_row_damaged(line));
-                    if disc_entries
-                        .insert(entry.disc_hash.clone(), entry)
-                        .is_some()
-                    {
-                        stats.disc_duplicate += 1;
-                    }
-                }
-                None => stats.disc_rejected += 1,
-            }
+            let Some(entry) = Self::parse_disc_entry(line) else {
+                stats.disc_rejected += 1;
+                continue;
+            };
+            stats.disc_damaged += usize::from(disc_row_damaged(line));
+            // The map key IS the entry's own `disc_hash` allocation, not a second copy.
+            let replaced = disc_entries.insert(entry.disc_hash.clone(), entry);
+            stats.disc_duplicate += usize::from(replaced.is_some());
         }
 
         let db = KeyDb {
@@ -525,21 +541,16 @@ impl KeyDb {
     /// is lenient: a syntactically valid but key-less file parses to an empty
     /// [`KeyDb`] rather than an error — callers needing a non-empty db must
     /// check the parsed contents.
-    pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
-        let (db, stats) = Self::load_counted(std::fs::File::open(path)?, path)?;
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let (db, stats) = Self::load_counted(File::open(path)?, path)?;
         stats.log();
         Ok(db)
     }
 
     // `Self::load` from an ALREADY-OPEN file, without the log.
-    pub(crate) fn load_counted(
-        f: std::fs::File,
-        path: &std::path::Path,
-    ) -> std::io::Result<(Self, ParseStats)> {
-        // Read through a hard `take` cap rather than trusting a stat: a
-        // `metadata` pre-check reports len 0 for a FIFO/char device (e.g. would
-        // read `/dev/zero` forever). One byte past cap matches `read_capped_to_string`.
-        use std::io::Read;
+    pub(crate) fn load_counted(f: File, path: &Path) -> io::Result<(Self, ParseStats)> {
+        // Read through a hard `take` cap rather than trusting a stat: a `metadata`
+        // pre-check reports len 0 for a FIFO/char device (e.g. would read `/dev/zero` forever).
         let mut buf = Vec::new();
         f.take(MAX_KEYDB_BYTES + 1).read_to_end(&mut buf)?;
         if buf.len() as u64 > MAX_KEYDB_BYTES {
@@ -549,136 +560,99 @@ impl KeyDb {
         Ok(Self::parse_counted(&data))
     }
 
-    /// Look up a disc by its hash. Returns the full entry.
+    /// Look up a disc by its hash, in any case, with or without the `0x`.
     pub fn find_disc(&self, disc_hash: &str) -> Option<&DiscEntry> {
-        let hash = disc_hash
-            .trim()
-            .to_lowercase()
-            .trim_start_matches("0x")
-            .to_string();
-        // No-prefix fallback below (every stored key carries "0x", see
-        // find_vuk); kept as a defensive match for the lookup contract.
-        self.disc_entries
-            .get(format!("0x{hash}").as_str())
-            .or_else(|| self.disc_entries.get(hash.as_str()))
+        self.disc_entries.get(stored_hash(disc_hash).as_str())
     }
 
     /// Serialize back to keydb.cfg text — the INVERSE of [`Self::parse`], so the
     /// keydb wire format lives in ONE place (parse + emit together). Emits, in a
     /// deterministic order: host certs, device keys, processing keys, then one
     /// line per disc entry (sorted by hash). `parse(to_keydb_cfg(kd))` reproduces
-    /// every field (see `round_trips_through_parse`). Used by the key-import tool
-    /// to export a complete keydb.cfg (keys + host certs + VIDs).
+    /// every field. Used by the key-import tool to export a complete keydb.cfg (keys + host certs + VIDs).
     pub fn to_keydb_cfg(&self) -> String {
-        fn hx(b: &[u8]) -> String {
-            use std::fmt::Write;
-            let mut s = String::with_capacity(b.len() * 2);
-            for x in b {
-                let _ = write!(s, "{x:02x}");
-            }
-            s
-        }
         let mut out = String::new();
+        // Writing to a `String` cannot fail.
+        let _ = self.write_cfg(&mut out);
+        out
+    }
 
-        // AACS 1.0: | HC | HOST_PRIV_KEY 0x.. | HOST_CERT 0x.. ; Revoked in MKBv<N>, its 2.0 half
-        // on an `| HC2 |` line after it. A cert with only that half goes first: behind an `HC`
-        // row without one, the parser would give it to that row.
-        let (hc2_only, with_v1): (Vec<_>, Vec<_>) = self.host_certs.iter().partition(|hc| {
+    fn write_cfg(&self, out: &mut String) -> fmt::Result {
+        // A cert with only the AACS 2.0 half goes first: behind an `HC` row without one, the
+        // parser would give it to that row.
+        let (hc2_only, with_hc): (Vec<_>, Vec<_>) = self.host_certs.iter().partition(|hc| {
             hc.cert.certificate.is_empty()
                 && hc.cert.private_key_v2.is_some()
                 && hc.cert.certificate_v2.is_some()
         });
-        let hc2_count = hc2_only.len();
-        for (i, hc) in hc2_only.into_iter().chain(with_v1).enumerate() {
-            let revoked = hc
+        let hc2_only = hc2_only.into_iter().map(|hc| (hc, false));
+        for (hc, has_hc_row) in hc2_only.chain(with_hc.into_iter().map(|hc| (hc, true))) {
+            let cert = &hc.cert;
+            let mut revoked = hc
                 .revoked_at_mkb
                 .map(|n| format!(" ; Revoked in MKBv{n}"))
                 .unwrap_or_default();
-            let has_hc_row = i >= hc2_count;
             if has_hc_row {
-                out.push_str("| HC | HOST_PRIV_KEY 0x");
-                out.push_str(&hx(&hc.cert.private_key));
-                out.push_str(" | HOST_CERT 0x");
-                out.push_str(&hx(&hc.cert.certificate));
-                out.push_str(&revoked);
-                out.push('\n');
+                let (key, cert) = (Hex(&cert.private_key), Hex(&cert.certificate));
+                writeln!(
+                    out,
+                    "| HC | HOST_PRIV_KEY {key} | HOST_CERT {cert}{revoked}"
+                )?;
+                revoked.clear();
             }
-            // AACS 2.0 (HC2): inverse of `parse_host_cert_v2`.
-            if let (Some(pk2), Some(cert2)) = (
-                hc.cert.private_key_v2.as_ref(),
-                hc.cert.certificate_v2.as_ref(),
-            ) {
-                out.push_str("| HC2 | HOST_PRIV_KEY 0x");
-                out.push_str(&hx(pk2));
-                out.push_str(" | HOST_CERT 0x");
-                out.push_str(&hx(cert2));
-                if !has_hc_row {
-                    out.push_str(&revoked);
-                }
-                out.push('\n');
+            if let (Some(key), Some(cert)) = (&cert.private_key_v2, &cert.certificate_v2) {
+                let (key, cert) = (Hex(key), Hex(cert));
+                writeln!(
+                    out,
+                    "| HC2 | HOST_PRIV_KEY {key} | HOST_CERT {cert}{revoked}"
+                )?;
             }
         }
 
-        // Device keys: | DK | DEVICE_KEY 0x.. | DEVICE_NODE 0x.. | KEY_UV 0x.. | KEY_U_MASK_SHIFT 0x..
         for dk in &self.device_keys {
-            out.push_str("| DK | DEVICE_KEY 0x");
-            out.push_str(&hx(&dk.key));
-            out.push_str(&format!(
-                " | DEVICE_NODE 0x{:04x} | KEY_UV 0x{:08x} | KEY_U_MASK_SHIFT 0x{:02x}\n",
-                dk.node, dk.uv, dk.u_mask_shift
-            ));
+            writeln!(
+                out,
+                "| DK | DEVICE_KEY {} | DEVICE_NODE 0x{:04x} | KEY_UV 0x{:08x} | KEY_U_MASK_SHIFT 0x{:02x}",
+                Hex(&dk.key),
+                dk.node,
+                dk.uv,
+                dk.u_mask_shift
+            )?;
         }
-
-        // Processing keys: | PK | 0x..
         for pk in &self.processing_keys {
-            out.push_str("| PK | 0x");
-            out.push_str(&hx(pk));
-            out.push('\n');
+            writeln!(out, "| PK | {}", Hex(pk))?;
         }
 
-        // Per-disc entries, sorted by hash for a deterministic, diff-friendly file.
-        let mut hashes: Vec<&Arc<str>> = self.disc_entries.keys().collect();
-        hashes.sort();
-        for h in hashes {
-            let d = &self.disc_entries[&**h];
-            // `parse` keeps the `hash_part` verbatim, so the stored `disc_hash`
-            // already carries its `0x` prefix — emit it as-is (prefixing another
-            // `0x` would double it on re-parse).
-            out.push_str(h);
-            out.push_str(" = ");
-            // Parse stores the title VERBATIM (parens and all), so emitting it
-            // bare round-trips through parse. Empty → "Unknown".
-            if d.title.is_empty() {
-                out.push_str("Unknown");
+        // Sorted by hash for a deterministic, diff-friendly file.
+        let mut discs: Vec<_> = self.disc_entries.iter().collect();
+        discs.sort_unstable_by_key(|(hash, _)| *hash);
+        for (hash, d) in discs {
+            // The stored hash carries its `0x`, and the title is kept as it was read.
+            let title = if d.title.is_empty() {
+                "Unknown"
             } else {
-                out.push_str(&d.title);
-            }
-            if let Some(mk) = d.media_key {
-                out.push_str(" | M | 0x");
-                out.push_str(&hx(&mk));
-            }
-            if let Some(id) = d.vid {
-                out.push_str(" | I | 0x");
-                out.push_str(&hx(&id));
-            }
-            if let Some(vuk) = d.vuk {
-                out.push_str(" | V | 0x");
-                out.push_str(&hx(&vuk));
+                &d.title
+            };
+            write!(out, "{hash} = {title}")?;
+            for (tag, key) in [("M", d.media_key), ("I", d.vid), ("V", d.vuk)] {
+                if let Some(key) = key {
+                    write!(out, " | {tag} | {}", Hex(&key))?;
+                }
             }
             if !d.unit_keys.is_empty() {
                 out.push_str(" | U |");
                 for (n, k) in &d.unit_keys {
-                    out.push_str(&format!(" {}-0x{}", n, hx(k)));
+                    write!(out, " {n}-{}", Hex(k))?;
                 }
             }
-            // After the last field, whichever it is: every value arm cuts at the `;`.
+            // After the last field, whichever it is: every value is cut at the `;`.
             if d.mkb_version.is_some() || d.volume_size.is_some() || d.is_uhd {
                 out.push_str(" ;");
                 if let Some(v) = d.mkb_version {
-                    out.push_str(&format!(" MKBv{v}"));
+                    write!(out, " MKBv{v}")?;
                 }
-                if let Some(sz) = d.volume_size {
-                    out.push_str(&format!(" VolumeSize: {sz}"));
+                if let Some(size) = d.volume_size {
+                    write!(out, " VolumeSize: {size}")?;
                 }
                 if d.is_uhd {
                     out.push_str(" (UHD)");
@@ -686,145 +660,13 @@ impl KeyDb {
             }
             out.push('\n');
         }
-        out
-    }
-}
-
-// ── Private parsers (re-open the inherent impl) ─────────────────────────────
-
-impl KeyDb {
-    fn parse_device_key(line: &str) -> Option<DeviceKey> {
-        // | DK | DEVICE_KEY 0x... | DEVICE_NODE 0x... | KEY_UV 0x... | KEY_U_MASK_SHIFT 0x...
-        let key_str = line.split("DEVICE_KEY").nth(1)?.split('|').next()?.trim();
-        let node_str = line.split("DEVICE_NODE").nth(1)?.split('|').next()?.trim();
-        let uv_str = line.split("KEY_UV").nth(1)?.split('|').next()?.trim();
-        let shift_str = line
-            .split("KEY_U_MASK_SHIFT")
-            .nth(1)?
-            .split(';')
-            .next()?
-            .split('|')
-            .next()?
-            .trim();
-
-        Some(DeviceKey {
-            key: parse_hex16(key_str)?,
-            // Canonical hex parsers (one prefix/case rule for the whole workspace)
-            // — NOT an ad-hoc `from_str_radix(trim_start_matches("0x"))`, whose
-            // case-sensitive strip silently dropped an uppercase-`0X` value.
-            node: libfreemkv::hex::parse_hex_u16(node_str)?,
-            uv: libfreemkv::hex::parse_hex_u32(uv_str)?,
-            u_mask_shift: libfreemkv::hex::parse_hex_u8(shift_str)?,
-        })
+        Ok(())
     }
 
-    fn parse_processing_key(line: &str) -> Option<[u8; 16]> {
-        // | PK | 0x...
-        let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() >= 3 {
-            let key_str = parts[2].split(';').next()?.trim();
-            return parse_hex16(key_str);
-        }
-        None
-    }
-
-    // Parse an orphan DK row: `| DK |` with only `DEVICE_KEY` (no position
-    // metadata), treated as terminal/unpositioned by the brute walker. `None`
-    // if a position field is present — those are positioned DKs (`parse_device_key`).
-    fn parse_orphan_dk(line: &str) -> Option<[u8; 16]> {
-        if line.contains("DEVICE_NODE")
-            || line.contains("KEY_UV")
-            || line.contains("KEY_U_MASK_SHIFT")
-        {
-            return None;
-        }
-        let key_str = line
-            .split("DEVICE_KEY")
-            .nth(1)?
-            .split('|')
-            .next()?
-            .split(';')
-            .next()?
-            .trim();
-        parse_hex16(key_str)
-    }
-
-    fn parse_host_cert(line: &str) -> Option<KeydbHostCert> {
-        // | HC | HOST_PRIV_KEY 0x... | HOST_CERT 0x... ; Revoked in MKBv<N>
-        let priv_str = line
-            .split("HOST_PRIV_KEY")
-            .nth(1)?
-            .split('|')
-            .next()?
-            .trim();
-        let cert_str = line
-            .split("HOST_CERT")
-            .nth(1)?
-            .split(';')
-            .next()?
-            .split('|')
-            .next()?
-            .trim();
-
-        let certificate = parse_hex(cert_str)?;
-        // AACS 1.0 host certs are 92 bytes; drop malformed/short rows at
-        // parse time so the handshake never attempts junk (mirrors the v2
-        // path, which enforces >= 132).
-        if certificate.len() < 92 {
-            return None;
-        }
-
-        Some(KeydbHostCert {
-            cert: HostCert {
-                private_key: parse_hex20(priv_str)?,
-                certificate,
-                private_key_v2: None,
-                certificate_v2: None,
-            },
-            revoked_at_mkb: parse_revoked_at_mkb(line),
-        })
-    }
-
-    /// Parse AACS 2.0 host cert: `| HC2 | HOST_PRIV_KEY 0x... | HOST_CERT 0x...`
-    /// Returns the private key, the cert bytes, and the `Revoked in MKBv<N>`
-    /// generation (if the line carries that comment).
-    fn parse_host_cert_v2(line: &str) -> Option<([u8; 32], Vec<u8>, Option<u32>)> {
-        let priv_str = line
-            .split("HOST_PRIV_KEY")
-            .nth(1)?
-            .split('|')
-            .next()?
-            .trim();
-        let cert_str = line
-            .split("HOST_CERT")
-            .nth(1)?
-            .split(';')
-            .next()?
-            .split('|')
-            .next()?
-            .trim();
-
-        let priv_bytes = parse_hex(priv_str)?;
-        if priv_bytes.len() != 32 {
-            return None;
-        }
-        let mut pk = [0u8; 32];
-        pk.copy_from_slice(&priv_bytes);
-
-        let cert = parse_hex(cert_str)?;
-        if cert.len() < 132 {
-            return None;
-        }
-
-        Some((pk, cert, parse_revoked_at_mkb(line)))
-    }
-
-    // `pub(crate)`: the keydb index re-parses one row with it at lookup time.
+    // 0x<hash> = <title> | D | <date> | M | 0x<mk> | I | 0x<id> | V | 0x<vuk> | U | <unit_keys> ; <comment>
     pub(crate) fn parse_disc_entry(line: &str) -> Option<DiscEntry> {
-        // 0x<hash> = <title> | D | <date> | M | 0x<mk> | I | 0x<id> | V | 0x<vuk> | U | <unit_keys> ; <comment>
         let (_, rest) = line.split_once(" = ")?;
-        // `disc_row_hash` is the whole accept/reject decision (the rest of this
-        // parse cannot fail); it guarantees an ASCII `0x`/`0X` + hex digits hash.
+        // `disc_row_hash` is the whole accept/reject decision: the rest cannot fail.
         let disc_hash: Arc<str> = Arc::from(disc_row_hash(line)?.to_ascii_lowercase());
 
         // Title kept VERBATIM (trimmed), a faithful copy for exact round-trip. The `;`
@@ -834,37 +676,25 @@ impl KeyDb {
             Some((title, fields)) => (title, fields.split_once(';').map_or("", |(_, c)| c)),
             None => rest.split_once(';').unwrap_or((rest, "")),
         };
-        let title = title.trim().to_string();
-
-        // The comment (e.g. "; MKBv76/BEE/FindVUK 1.74 - VolumeSize: 81309007872 (UHD)")
-        // carries metadata the key fields don't.
-        let mkb_version: Option<u32> = parse_digits_after(comment, "MKBv");
-        let volume_size: Option<u64> = parse_digits_after(comment, "VolumeSize:");
-        let is_uhd = comment.contains("(UHD)");
-
-        // Parse fields by tag
-        let mut media_key = None;
-        let mut vid = None;
-        let mut vuk = None;
-        let mut unit_keys = Vec::new();
-        scan_disc_fields(rest, |field| match field {
-            DiscField::MediaKey(k) => media_key = Some(k),
-            DiscField::Vid(k) => vid = Some(k),
-            DiscField::Vuk(k) => vuk = Some(k),
-            DiscField::UnitKey(n, k) => unit_keys.push((n, k)),
-        });
-
-        Some(DiscEntry {
+        let mut entry = DiscEntry {
             disc_hash,
-            title,
-            media_key,
-            vid,
-            vuk,
-            unit_keys,
-            mkb_version,
-            volume_size,
-            is_uhd,
-        })
+            title: title.trim().to_string(),
+            media_key: None,
+            vid: None,
+            vuk: None,
+            unit_keys: Vec::new(),
+            // e.g. "; MKBv76/BEE/FindVUK 1.74 - VolumeSize: 81309007872 (UHD)"
+            mkb_version: parse_digits_after(comment, "MKBv"),
+            volume_size: parse_digits_after(comment, "VolumeSize:"),
+            is_uhd: comment.contains("(UHD)"),
+        };
+        scan_disc_fields(rest, |field| match field {
+            DiscField::MediaKey(k) => entry.media_key = Some(k),
+            DiscField::Vid(k) => entry.vid = Some(k),
+            DiscField::Vuk(k) => entry.vuk = Some(k),
+            DiscField::UnitKey(n, k) => entry.unit_keys.push((n, k)),
+        });
+        Some(entry)
     }
 }
 

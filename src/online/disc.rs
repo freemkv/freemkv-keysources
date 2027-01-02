@@ -122,7 +122,7 @@ static TAKEN_UP: Mutex<BTreeMap<(String, String, String), Instant>> = Mutex::new
 
 /// Whether `name` is to be sent now. Not when it was a short time ago, or still is being sent.
 fn take_up(base_url: &str, disc_hash: &str, name: &str) -> bool {
-    let mut taken = TAKEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    let mut taken = lock(&TAKEN_UP);
     taken.retain(|_, since| since.elapsed() < ID_LIFETIME);
     let of = (base_url.to_owned(), disc_hash.to_owned(), name.to_owned());
     let now = !taken.contains_key(&of);
@@ -133,7 +133,7 @@ fn take_up(base_url: &str, disc_hash: &str, name: &str) -> bool {
 /// It was not sent after all, so that a later scan does it.
 fn give_up(base_url: &str, disc_hash: &str, name: &str) {
     let of = (base_url.to_owned(), disc_hash.to_owned(), name.to_owned());
-    let mut taken = TAKEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    let mut taken = lock(&TAKEN_UP);
     taken.remove(&of);
 }
 
@@ -179,14 +179,14 @@ impl Lookup<'_> {
     // An id this source got for the disc a short time ago. It is taken out, so that one which
     // leads to a failure is not used again.
     fn known_id(&self) -> Option<String> {
-        let mut known = self.source.known();
+        let mut known = lock(&self.source.known);
         let (id, since) = known.remove(&(self.kind, self.disc_hash.clone()))?;
         (since.elapsed() < ID_LIFETIME).then_some(id)
     }
 
     fn remember(&self, id: &str) {
         let of = (self.kind, self.disc_hash.clone());
-        let mut known = self.source.known();
+        let mut known = lock(&self.source.known);
         known.insert(of, (id.to_owned(), Instant::now()));
     }
 
@@ -222,7 +222,7 @@ impl Lookup<'_> {
                 None => continue,
             };
             // So that `later` does not send it again.
-            take_up(&self.source.base_url, &self.disc_hash, name);
+            take_up(&self.source.service.base_url, &self.disc_hash, name);
             let (id, name) = (id.to_owned(), name.clone());
             uploads.push(self.start(move |e, halt| put(e, &id, &name, body, halt))?);
         }
@@ -272,7 +272,7 @@ impl Lookup<'_> {
     // Gets what `later` names now, while nothing else reads the disc, and sends it in the
     // background. Only a Stop is an error.
     fn send_later(&self, opened: &Opened) -> Step<()> {
-        let base_url = &self.source.base_url;
+        let base_url = &self.source.service.base_url;
         let mut bodies = Vec::new();
         for name in &opened.later {
             if !take_up(base_url, &self.disc_hash, name) {
@@ -287,7 +287,7 @@ impl Lookup<'_> {
             }
         }
         if !bodies.is_empty() {
-            let (endpoint, disc_hash) = (self.source.endpoint(), self.disc_hash.clone());
+            let (endpoint, disc_hash) = (self.source.service.clone(), self.disc_hash.clone());
             send_in_background(endpoint, disc_hash, opened.id.clone(), bodies);
         }
         Ok(())
@@ -298,13 +298,13 @@ impl Lookup<'_> {
         &self,
         request: impl FnOnce(&Endpoint, &Halt) -> Step<T> + Send + 'static,
     ) -> Step<mpsc::Receiver<Step<T>>> {
-        let endpoint = self.source.endpoint();
+        let endpoint = self.source.service.clone();
         let (halt, progress) = (self.halt.clone(), self.ctx.progress().cloned());
         start_worker(&slot_host(&endpoint.base_url), self.halt, move || {
             // §2.1 bullet 3: "The K1 worker holds busy() while a key-service call is
             // in flight", also past a Stop the caller already gave up on.
             let _busy = progress.as_ref().map(Liveness::busy);
-            ACTIVE_QUERY_PROGRESS.with(|p| *p.borrow_mut() = progress.clone());
+            ACTIVE_QUERY_PROGRESS.set(progress.clone());
             request(&endpoint, &halt)
         })
         .map_err(|e| (e, None))
@@ -318,8 +318,7 @@ impl Lookup<'_> {
 /// The disc hash as the protocol has it, 40 hex digits; `None` for anything else.
 pub(super) fn protocol_hash(disc_hash: &str) -> Option<String> {
     let hex = disc_hash.strip_prefix("0x").unwrap_or(disc_hash);
-    let good = hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit());
-    good.then(|| hex.to_ascii_lowercase())
+    exact_hex::<20>(hex).map(|_| hex.to_ascii_lowercase())
 }
 
 // What `read` makes of an answer, with the reachability when that is a failure.
@@ -363,7 +362,7 @@ pub(super) fn read_opened(
             tracing::warn!(
                 target: "freemkv::keysource",
                 phase = "keyserver_request",
-                path = on_wire(|_| ()).path,
+                path = WIRE.get().path,
                 http_status = 404,
                 has_token,
                 "the key service does not accept the token, or gives no keys: a missing, wrong \
@@ -427,7 +426,7 @@ pub(super) fn read_taken(resp: ureq::http::Response<ureq::Body>) -> Result<Given
             tracing::info!(
                 target: "freemkv::keysource",
                 phase = "keyserver_request",
-                path = on_wire(|_| ()).path,
+                path = WIRE.get().path,
                 http_status = 404,
                 "the key service did not take what it asked for"
             );
@@ -474,7 +473,7 @@ pub(super) fn read_keys(
         kind = kind.name(),
         keys,
         ?missing,
-        elapsed_ms = on_wire(|_| ()).elapsed_ms(),
+        elapsed_ms = WIRE.get().elapsed_ms(),
         "{}",
         match &answer {
             Keys::Missing(_) => "the key service needs something that was not sent",
@@ -491,7 +490,7 @@ fn unreadable(problem: &'static str) -> Error {
     tracing::warn!(
         target: "freemkv::keysource",
         phase = "keyserver_request",
-        path = on_wire(|_| ()).path,
+        path = WIRE.get().path,
         error_code = err.code(),
         problem,
         "the key service's answer cannot be read, so none of it is used"
@@ -656,7 +655,7 @@ fn send_in_background(
     let spawned = std::thread::Builder::new()
         .name("keysource-later".into())
         .spawn(move || {
-            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let _turn = lock(&ONE_AT_A_TIME);
             for (name, body) in bodies {
                 if !send_one_later(&endpoint, &id, &name, body) {
                     give_up(&endpoint.base_url, &disc_hash, &name);

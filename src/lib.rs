@@ -13,14 +13,16 @@ pub mod keydb_format;
 mod keydb_index;
 mod online;
 mod paths;
+#[cfg(test)]
+mod test_fixtures;
 
 pub use keydb::{KeydbSource, UpdateResult};
 pub use keydb_format::{DiscEntry, KeyDb};
 #[cfg(feature = "test-hooks")]
 pub use online::set_last_decode_reachability;
 pub use online::{
-    DecodeReachability, KeyserverAnswer, KeyserverUrlFault, KeyserverUrlRejection, OnlineSource,
-    check_keyserver_url, check_keyserver_url_static, clean_pasted, take_last_decode_reachability,
+    DecodeReachability, KeyserverAnswer, KeyserverUrlRejection, OnlineSource,
+    check_keyserver_url_static, clean_pasted, take_last_decode_reachability,
     validate_keyserver_url,
 };
 pub use paths::{default_keydb_path, existing_keydb_path};
@@ -30,11 +32,18 @@ pub use libfreemkv::KeySource;
 pub use libfreemkv::aacs::types::UnitKey;
 pub use libfreemkv::keysource::ResolveCtx;
 
-// VUK -> the disc's terminal Unit Keys, by position.
-pub(crate) fn uks_from_vuk(vuk: &[u8; 16], enc_title_keys: &[[u8; 16]]) -> Vec<UnitKey> {
-    enc_title_keys
-        .iter()
-        .enumerate()
-        .map(|(i, e)| UnitKey::new(i as u32, libfreemkv::aacs::derive::decrypt_unit_key(vuk, e)))
-        .collect()
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+// The value under `mutex`, also after a panic elsewhere: one must not fail every later lookup.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// `N` bytes from exactly `2 * N` hex digits. The length is checked first because the shared
+// parser also takes a `0x` prefix and white space.
+fn exact_hex<const N: usize>(digits: &str) -> Option<[u8; N]> {
+    if digits.len() != 2 * N {
+        return None;
+    }
+    libfreemkv::hex::parse_hex_fixed(digits)
 }
